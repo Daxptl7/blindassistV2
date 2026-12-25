@@ -61,7 +61,8 @@ def controller():
              "_execute_broker_request", "_physical_mode_request", "run_mode", "_run_mode",
              "_cooperative_menu_choice", "_get_menu_choice", "_has_any_input_device", "main",
              "shutdown", "_has", "_object_detection_stop_requested",
-             "_initialize_terminal_ipc", "_close_terminal_ipc"}
+             "_initialize_terminal_ipc", "_close_terminal_ipc",
+             "_get_menu_items", "_stop_menu_speech", "_browse_menu_with_buttons"}
     tree = ast.parse((ROOT / "main.py").read_text())
     selected = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in selected} == names
@@ -70,7 +71,12 @@ def controller():
     module.__dict__.update({
         "threading": threading, "time": clock, "sys": sys, "BASE_DIR": ROOT,
         "PUBLIC": PUBLIC, "PRIVATE": PRIVATE, "current_policy": current_policy, "processing_session": processing_session,
-        "_command_broker": None, "_terminal_ipc_server": None,
+        "_command_broker": None, "_terminal_ipc_server": None, "_live_ai_controller": None,
+        "LiveAIRequested": type("LiveAIRequested", (Exception,), {}),
+        "_setup_live_ai": mock.Mock(), "_drain_button_messages": mock.Mock(),
+        "_DEFAULT_ENABLED_MODES": ["1", "3", "4", "5", "6", "7"],
+        "_CAROUSEL_MODES": ("1", "3", "4", "5", "6", "7"),
+        "_MENU_LABELS": {m: f"Mode {m}" for m in "0123456789"},
         "_mode_execution_thread": threading.current_thread(),
         "_mode_execution_depth": 0, "_dispatching_request_id": None, "_mode_failed": False,
         "_active_request_params": {}, "_active_cancel_event": None,

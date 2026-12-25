@@ -11,6 +11,7 @@ import json
 import threading
 import time
 from modules.privacy_policy import PUBLIC, PRIVATE, current_policy, processing_session
+from services.live_ai_controls import LiveAIRequested
 
 from pathlib import Path
 
@@ -59,6 +60,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("MainController")
 _shutdown_done = False
+_live_ai_controller = None
 
 # Internal admission only: no transport or new hardware controller.
 _command_broker = None
@@ -185,26 +187,41 @@ def _speak(text, block=False, lang="eng", stop_check=None, device=None):
     default English voice reads Devanagari and Gujarati script as either
     silence or nonsense.
     """
-    if _has("tts"):
-        options = {"lang": lang, "block": block or current_policy().private}
-        if stop_check is not None:
-            options["stop_check"] = stop_check
-        if device is not None:
-            return _modules["tts"].speak_on_device(text, device, **options)
-        return _modules["tts"].speak(text, **options)
-    else:
-        if not current_policy().private:
+    controller = globals().get("_live_ai_controller")
+    if controller is not None:
+        controller.check_requested()
+    try:
+        if _has("tts"):
+            options = {"lang": lang, "block": block or current_policy().private}
+            if stop_check is not None:
+                options["stop_check"] = stop_check
+            if device is not None:
+                return _modules["tts"].speak_on_device(text, device, **options)
+            return _modules["tts"].speak(text, **options)
+        elif not current_policy().private:
             print(f"[TTS OFFLINE] {text}")
+    finally:
+        if controller is not None:
+            controller.check_requested()
 
 
 def _deliver_result(text, lang="eng", *, serial=None, choose_output=None,
                     stop_check=None, before_play=None):
-    """Ask where to hear a completed result without changing the next prompt."""
+    """Ask where to hear a completed result, or auto-route when earphones are connected."""
     if not text:
         return None
     if not _has("privacy"):
         _speak("Audio output selection is unavailable. The result was not spoken.")
         return None
+    if choose_output is None and _has("tts"):
+        tts_mod = _modules.get("tts")
+        earphone_fn = getattr(tts_mod, "connected_earphone_device", None)
+        if callable(earphone_fn) and earphone_fn():
+            choose_output = lambda: "PRIVATE"
+        elif not getattr(tts_mod, "IS_MACOS", True):
+            avail_fn = getattr(tts_mod, "_alsa_playback_devices", None)
+            if callable(avail_fn) and avail_fn():
+                choose_output = lambda: "NORMAL"
     try:
         return _modules["privacy"].speak_document_with_privacy_check(
             text, lang, _morse_serial_singleton if serial is None else serial,
@@ -242,8 +259,22 @@ def _process_cancellable(operation, timeout=90):
         cancel_watcher()
 
 
+def _play_earcon(kind: str):
+    """Play a non-speech audio cue ('ready', 'thinking', 'error') when available."""
+    if _has("tts"):
+        fn = getattr(_modules["tts"], "play_earcon", None)
+        if callable(fn):
+            try:
+                fn(kind)
+            except Exception:
+                pass
+
+
 def _ask_ai_cancellable(prompt, **kwargs):
     # Only the caller may speak. A cancelled provider cannot enqueue a late answer.
+    earcon = globals().get("_play_earcon")
+    if callable(earcon):
+        earcon("thinking")
     kwargs.update(speak_fn=None, flush_fn=None)
     return _process_cancellable(lambda: _modules["ai_query"].ask_ai(prompt, **kwargs))
 
@@ -282,16 +313,18 @@ def _listen(lang: str = "en-IN", announce: bool = False):
 # How many presses of Button 3 end an open-ended recording, and how long the
 # user may take between them. Three presses (rather than one) so that a stray
 # knock against the button cannot cut a question short.
-_STOP_PRESSES = int(_settings.get("voice_stop_press_count", 3))
+_STOP_PRESSES = int(_settings.get("voice_stop_press_count", 1))
 _STOP_PRESS_WINDOW_S = float(_settings.get("voice_stop_press_window_seconds", 4.0))
 
 
-def _button3_stop_signal(required_presses=None, confirm_stops=False):
+def _button3_stop_signal(required_presses=None, confirm_stops=False, *, capture_event=None):
     """Watch Button 3 in the background; return (stop_check, cancel).
 
     stop_check() is polled by voice.listen() and returns True once Button 3 has
     been pressed the requested number of times in a row, each within
     _STOP_PRESS_WINDOW_S of the last. cancel() stops the watcher thread.
+    OCR can also pass capture_event to receive Button 1 through this same
+    queue consumer, rather than starting a competing button reader.
 
     Live Translation passes ``required_presses=2`` and ``confirm_stops=True``
     because its public control is a double-press. Voice recording keeps the
@@ -323,11 +356,17 @@ def _button3_stop_signal(required_presses=None, confirm_stops=False):
         while not finished.is_set():
             try:
                 msg = serial.get_message(timeout=0.3)
+            except LiveAIRequested:
+                stopped.set()
+                return
             except Exception as e:
                 logger.debug(f"Button read error while recording: {e}")
                 time.sleep(0.3)
                 continue
             if msg is None:
+                continue
+            if capture_event is not None and msg == "RAW:1":
+                capture_event.set()
                 continue
 
             now = time.time()
@@ -360,7 +399,8 @@ def _button3_stop_signal(required_presses=None, confirm_stops=False):
         finished.set()
         watcher.join(timeout=1)
 
-    return (lambda: stopped.is_set() or _active_cancel_requested()), _cancel
+    cancel_fn = globals().get("_active_cancel_requested")
+    return (lambda: stopped.is_set() or bool(cancel_fn and cancel_fn())), _cancel
 
 
 def _settle_button_input():
@@ -399,10 +439,11 @@ def _listen_until_stopped(lang: str = "en-IN", prompt: str | None = None):
     if prompt:
         _speak(prompt)
     if _morse_serial_singleton is not None:
-        _speak(f"Take as long as you need. Press button 3 "
-               f"{_STOP_PRESSES} times when you are finished.", block=True)
+        stop_cue = ("Press button 3 when done." if _STOP_PRESSES == 1
+                    else f"Press button 3 {_STOP_PRESSES} times when done.")
+        _speak(stop_cue, block=True)
     elif _STDIN_IS_TTY:
-        _speak("Take as long as you need. Press Enter when you are finished.", block=True)
+        _speak("Press Enter when done.", block=True)
 
     # Let the speaker finish before the microphone opens — otherwise the device
     # records its own prompt and tries to answer it.
@@ -416,10 +457,16 @@ def _listen_until_stopped(lang: str = "en-IN", prompt: str | None = None):
     # delayed Morse classification messages are finished. This keeps a
     # Button-1/3 mode selection from becoming input for the new voice mode.
     _settle_button_input()
+    _play_earcon("ready")
     stop_check, cancel = _button3_stop_signal()
 
     try:
-        return _modules["voice"].listen(lang, stop_check=stop_check, manual_stop=True)
+        options = dict(stop_check=stop_check, manual_stop=True)
+        controller = globals().get("_live_ai_controller")
+        if controller is not None:
+            options.update(cancel_check=controller.router.requested.is_set,
+                           process_fn=controller.process_cancellable)
+        return _modules["voice"].listen(lang, **options)
     except Exception as e:
         logger.warning(f"Voice capture error: {e}")
         return None
@@ -435,6 +482,7 @@ def _speak_voice_failure(default: str = "I didn't catch that. Please try again."
             reason = _modules["voice"].get_last_error()
         except Exception:
             reason = None
+    _play_earcon("error")
     _speak(reason or default)
 
 
@@ -458,11 +506,61 @@ def _keyboard_input(prompt: str = "", default=None):
 
 # ── MODE HANDLERS ───────────────────────────────────────────
 
+def _speak_ocr_document(text):
+    """Let Button 3 pause OCR playback for a skip confirmation."""
+    from modules import confidential_mode
+
+    serial = _morse_serial_singleton
+    skip_requested = False
+
+    def check_skip():
+        nonlocal skip_requested
+        if not skip_requested:
+            button = serial.wait_for_raw_button(timeout=0.01)
+            skip_requested = str(button) == "3"
+        return skip_requested
+
+    def prepare_playback():
+        _drain_button_messages()
+        _speak("Press button 3 to skip.", block=True)
+
+    def confirm_skip():
+        nonlocal skip_requested
+        response = _select_with_buttons(
+            ("1", "2"),
+            "Skip the remaining reading? Button 1 yes, button 2 continue.",
+        )
+        skip_requested = False
+        _drain_button_messages()
+        return response == "1"
+
+    choose_output = None
+    if _has("tts"):
+        tts_mod = _modules.get("tts")
+        earphone_fn = getattr(tts_mod, "connected_earphone_device", None)
+        if callable(earphone_fn) and earphone_fn():
+            choose_output = lambda: "PRIVATE"
+        elif not getattr(tts_mod, "IS_MACOS", True):
+            avail_fn = getattr(tts_mod, "_alsa_playback_devices", None)
+            if callable(avail_fn) and avail_fn():
+                choose_output = lambda: "NORMAL"
+
+    return confidential_mode.speak_document_with_privacy_check(
+        text, "eng", serial, speak_fn=_speak,
+        choose_output=choose_output,
+        stop_check=check_skip if serial is not None else None,
+        before_play=prepare_playback if serial is not None else None,
+        on_interrupt=confirm_skip if serial is not None else None,
+    )
+
+
 def mode_ocr_scan():
     """Mode 1: OCR Scan → AI → TTS"""
     logger.info("Mode 1: OCR Scan")
-    ocr_lang = _remote_param("lang", "eng")
-    explain_choice = _remote_param("explain")
+    remote_param = globals().get("_remote_param") or (lambda _k, d=None: d)
+    publish_event = globals().get("_publish_mode_event") or (lambda *a, **kw: None)
+    ocr_lang = remote_param("lang", "eng")
+    explain_choice = remote_param("explain")
 
     if not _has("ocr"):
         _speak("OCR module is not available.")
@@ -477,16 +575,27 @@ def mode_ocr_scan():
 
     try:
         _drain_button_messages()
-        stop_check, stop_watcher = _button3_stop_signal()
+        capture_requested = threading.Event()
+        stop_check, stop_watcher = _button3_stop_signal(capture_event=capture_requested)
         try:
             if stop_check is not None:
-                _speak(f"Press button 3 {_STOP_PRESSES} times to cancel scanning.", block=True)
-            def guidance_speak(message):
+                cancel_cue = ("Press button 3 to cancel." if _STOP_PRESSES == 1
+                              else f"Press button 3 {_STOP_PRESSES} times to cancel.")
+                _speak(cancel_cue, block=True)
+            def guidance_speak(message, stop_check=None):
                 # Wait for each short prompt; the preview reader keeps only
-                # the newest image while speech plays.
-                _speak(message, block=True)
+                # the newest image while speech plays. A capture request can
+                # interrupt guidance without cancelling the OCR operation.
+                if not _has("tts"):
+                    return _speak(message, block=True)
+                try:
+                    return _speak(message, block=True, stop_check=stop_check)
+                except _modules["tts"].SpeechCancelled:
+                    if stop_check is None or not stop_check():
+                        raise
             text = _modules["ocr"].scan_and_read(
-                lang=ocr_lang, speak_fn=guidance_speak, stop_check=stop_check)
+                lang=ocr_lang, speak_fn=guidance_speak, stop_check=stop_check,
+                capture_check=capture_requested.is_set)
             if stop_check and stop_check():
                 text = "OCR scan cancelled."
         except KeyboardInterrupt:
@@ -528,14 +637,10 @@ def mode_ocr_scan():
         if current_policy().private:
             document_mode = "PRIVATE"
             _speak("Private O C R scan completed.", block=True)
-            _publish_mode_event("RESULT", {"mode": "1"}, is_private=True)
+            publish_event("RESULT", {"mode": "1"}, is_private=True)
         else:
             try:
-                from modules import confidential_mode as _cm
-                # Safely resolve the morse serial handle -- supports both variable
-                # names used across different versions of this file.
-                _ms_ref = _morse_serial_singleton  # always defined at module level
-                document_mode = _cm.speak_document_with_privacy_check(text, ocr_lang, _ms_ref)
+                document_mode = _speak_ocr_document(text)
                 if document_mode not in ("PRIVATE", "NORMAL"):
                     return
             except Exception as e:
@@ -549,16 +654,10 @@ def mode_ocr_scan():
                     "and try again."
                 )
                 return
-            _publish_mode_event("RESULT", {"mode": "1", "lang": ocr_lang, "text": text},
-                                is_private=(document_mode == "PRIVATE"))
+            publish_event("RESULT", {"mode": "1", "lang": ocr_lang, "text": text},
+                          is_private=(document_mode == "PRIVATE"))
 
         logger.info("OCR completed (%s characters).", len(text))
-
-        # Index into RAG vector store for semantic retrieval
-        if (current_policy().allow_persistence
-                and _has("ai_query") and hasattr(_modules["ai_query"], "index_text_in_rag")):
-            if _modules["ai_query"].index_text_in_rag(text):
-                logger.info("OCR text indexed into RAG vector store.")
 
         if explain_choice is True:
             response = "1"
@@ -567,10 +666,26 @@ def mode_ocr_scan():
         else:
             # The selector drains before speaking, preserves presses during the
             # prompt, and starts the full response window after speech completes.
-            response = _select_with_buttons(
-                ("1", "2"),
-                "Would you like an explanation? Press button 1 for yes, or button 2 for no.",
-            )
+            while True:
+                response = _select_with_buttons(
+                    ("1", "2", "3"),
+                    "Would you like an explanation? Button 1 yes, 2 no, 3 repeat.",
+                )
+                if response == "3":
+                    try:
+                        document_mode = _speak_ocr_document(text)
+                        if document_mode not in ("PRIVATE", "NORMAL"):
+                            return
+                    except Exception as e:
+                        logger.error(f"OCR result playback failed: {e}")
+                        _speak(
+                            "I read the page, but the selected audio output is unavailable. "
+                            "The document was not spoken. Please check the audio devices "
+                            "and try again."
+                        )
+                        return
+                    continue
+                break
         if response == "1":
             _speak("Analyzing...")
             if _has("ai_query"):
@@ -578,11 +693,18 @@ def mode_ocr_scan():
                     "Explain this in simple terms for a visually impaired student:",
                     context=text, speak_fn=_speak, flush_fn=_flush_speech)
                 if answer:
-                    _publish_mode_event("RESULT", {"mode": "1", "explanation": answer},
-                                        is_private=(document_mode == "PRIVATE" or current_policy().private))
+                    publish_event("RESULT", {"mode": "1", "explanation": answer},
+                                  is_private=(document_mode == "PRIVATE" or current_policy().private))
                 _deliver_result(answer)
             else:
                 _speak("AI module is not available.")
+
+        # Index after the question flow so skipping playback cannot leave the
+        # user waiting for embeddings before hearing the explanation prompt.
+        if (current_policy().allow_persistence
+                and _has("ai_query") and hasattr(_modules["ai_query"], "index_text_in_rag")):
+            if _modules["ai_query"].index_text_in_rag(text):
+                logger.info("OCR text indexed into RAG vector store.")
 
     finally:
         # UPDATED FOR NEW ocr.py: release_camera() takes no arguments and
@@ -615,8 +737,9 @@ def _morse_type_sentence(intro_message, timeout=90):
     Returns the typed sentence (str), or "" if nothing was typed.
     """
     if _morse_serial_singleton is not None:
-        _speak(intro_message)
-        _speak("Single-press button 3 for a space, double-press to send, long-press to backspace.")
+        _speak(intro_message, block=True)
+        _speak("Button 3: 1 press space, 2 send, hold delete.", block=True)
+        _drain_button_messages()
 
         def _on_update(event, letter, current_text):
             if event == "letter":
@@ -718,7 +841,7 @@ def _speak_voice_answer(answer):
 
 
 def mode_voice_ask():
-    """Mode 3: spoken questions and button-selected conversational follow-ups."""
+    """Mode 3 (Voice): spoken questions with auto-math and conversational follow-ups."""
     logger.info("Mode 3: Voice Ask")
 
     if not _has("ai_query"):
@@ -727,8 +850,20 @@ def mode_voice_ask():
 
     remote_prompt = _remote_param("prompt")
     if remote_prompt:
-        _speak("Thinking...")
-        answer = _ask_ai_cancellable(remote_prompt, detailed=bool(_remote_param("detailed", True)))
+        math_mod = globals().get("_modules", {}).get("mathsolver")
+        answer = None
+        math_handled = False
+        if _has("mathsolver") and math_mod is not None:
+            math_result = math_mod.solve(remote_prompt)
+            if math_result.ok:
+                answer = math_result.spoken
+                math_handled = True
+            elif math_result.error_code != "UNSUPPORTED":
+                answer = math_result.spoken
+                math_handled = True
+        if not math_handled:
+            _speak("Thinking...")
+            answer = _ask_ai_cancellable(remote_prompt, detailed=bool(_remote_param("detailed", True)))
         if answer:
             _publish_mode_event("RESULT", {"mode": "3", "question": remote_prompt, "answer": answer})
             _deliver_result(answer)
@@ -750,36 +885,100 @@ def mode_voice_ask():
 
         _speak(f"You asked: {question}")
         logger.info("Voice question captured (%s characters).", len(question))
-        _speak("Thinking...")
-        options = {"detailed": True}
-        if conversation:
-            options["context"] = (
-                "Previous conversation from this Voice Ask session. Use it to "
-                "understand follow-up references and answer the current question.\n\n"
-                + conversation
-            )
-        answer = _ask_ai_cancellable(question, **options)
-        if not answer:
-            return
+
+        math_mod = globals().get("_modules", {}).get("mathsolver")
+        math_handled = False
+        answer = None
+        if _has("mathsolver") and math_mod is not None:
+            math_result = math_mod.solve(question)
+            if math_result.ok:
+                logger.info(f"Ask assistant solved math locally: kind={math_result.kind}, exact={math_result.exact}")
+                answer = math_result.spoken
+                math_handled = True
+            elif math_result.error_code != "UNSUPPORTED":
+                logger.warning(f"Local math rejected input: {math_result.error_code}")
+                answer = math_result.spoken
+                math_handled = True
+
+        if not math_handled:
+            _speak("Thinking...")
+            options = {"detailed": True}
+            if conversation:
+                options["context"] = (
+                    "Previous conversation from this Voice Ask session. Use it to "
+                    "understand follow-up references and answer the current question.\n\n"
+                    + conversation
+                )
+            answer = _ask_ai_cancellable(question, **options)
+            if not answer:
+                return
 
         _publish_mode_event("RESULT", {"mode": "3", "question": question, "answer": answer})
-        interrupted = _speak_voice_answer(answer)
+
+        while True:
+            interrupted = _speak_voice_answer(answer)
+            if interrupted:
+                break
+            choice = _select_with_buttons(
+                ("1", "2", "3"),
+                "Button 1 follow-up, 2 menu, 3 repeat.",
+            )
+            if choice == "3":
+                continue
+            if choice != "1":
+                _speak("Returning to the main menu.")
+                return
+            break
+
         answer_label = "Assistant (playback interrupted)" if interrupted else "Assistant"
         conversation = (
             conversation + f"\nUser: {question[:1500]}\n{answer_label}: {answer[:3500]}\n"
         )[-5500:]
-        if interrupted:
-            # Button 1 already chose yes. Keep context and go straight to the
-            # next microphone prompt instead of asking the same choice again.
-            continue
-        choice = _select_with_buttons(
-            ("1", "2"),
-            "Would you like to ask a follow-up question? "
-            "Press button 1 for yes, or button 2 to return to the main menu.",
-        )
-        if choice != "1":
-            _speak("Returning to the main menu.")
+
+
+def _ask_with_morse():
+    """Handle Morse-typed questions in Ask Assistant with auto-math and AI Q&A."""
+    question = _morse_type_sentence("Type your question on the buttons.")
+    if not question:
+        _speak("No question received.")
+        return
+
+    math_mod = _modules.get("mathsolver")
+    if _has("mathsolver") and math_mod is not None:
+        math_result = math_mod.solve(question)
+        if math_result.ok:
+            logger.info(f"Ask assistant (Morse) solved math locally: kind={math_result.kind}, exact={math_result.exact}")
+            _deliver_result(math_result.spoken)
             return
+        if math_result.error_code != "UNSUPPORTED":
+            logger.warning(f"Local math rejected Morse input: {math_result.error_code}")
+            _speak(math_result.spoken)
+            return
+
+    _speak("Thinking...")
+    if _has("ai_query"):
+        answer = _ask_ai_cancellable(
+            question, speak_fn=_speak, flush_fn=_flush_speech
+        )
+        _deliver_result(answer)
+    else:
+        _speak("AI module is not available.")
+
+
+def mode_ask_assistant():
+    """Mode 3: Ask Assistant — choose Voice (Q&A + auto math) or Morse."""
+    logger.info("Mode 3: Ask Assistant")
+    if _remote_param("prompt"):
+        return mode_voice_ask()
+    method = _select_with_buttons(
+        ("1", "2"),
+        "Ask assistant. Button 1 voice, button 2 Morse.",
+    )
+    if method == "1":
+        return mode_voice_ask()
+    if method == "2":
+        return _ask_with_morse()
+    _speak("No input method selected. Returning to the main menu.")
 
 def _decode_morse_input(morse_text: str) -> str:
     """Decode a Morse code string (e.g. '.... . .-.. .-.. --- / .-- --- .-. .-.. -..') to English."""
@@ -956,7 +1155,7 @@ def _translation_choice(buttons, prompt, valid=("1", "2", "3")):
         choice = buttons.wait_for_raw_button(timeout=_BUTTON_CHOICE_TIMEOUT_S)
         if choice is None:
             # Stay in Translate while waiting; only the exit gesture leaves it.
-            _translation_speak(buttons, "Please choose an option, or press button 3 three times to leave translation.", block=True)
+            _translation_speak(buttons, "Choose an option, or press button 3 three times to exit.", block=True)
         elif str(choice) in valid:
             return str(choice)
 
@@ -984,10 +1183,10 @@ def _translation_listen(buttons, lang, prompt=None):
     _translation_speak(buttons, prompt or "Speak your text now.", block=True)
     if buttons.serial is not None:
         _translation_speak(buttons,
-            "Press button 3 once, then wait five seconds to finish recording. "
-            "Press button 3 three times to leave translation.", block=True)
+            "Press button 3 once, then wait 5 seconds when done. "
+            "Triple-press button 3 to exit.", block=True)
     else:
-        _translation_speak(buttons, "Press Enter when you are finished.", block=True)
+        _translation_speak(buttons, "Press Enter when done.", block=True)
     # Button 3's single action is delayed, so it cannot submit a recording
     # before the user has finished the three-click exit gesture.
     try:
@@ -1034,12 +1233,12 @@ def mode_translate():
     with TranslationButtons(_morse_serial_singleton) as buttons:
         try:
             while True:
-                print("\n[Mode 4 — Translate]  1=Voice  2=Morse  3=Live (wait 5 seconds)  333=Main menu")
+                print("\n[Mode 4 — Translate]  1=Single translation  2=Live translation  333=Main menu")
                 choice = _translation_choice(buttons,
-                    "Translation mode. Press button 1 for audio, or button 2 for Morse. "
-                    "Press button 3 once and wait five seconds for live conversation. "
-                    "Press button 3 three times within five seconds to return to the main menu.")
-                input_method = {"1": "voice", "2": "morse", "3": "live"}.get(choice)
+                    "Translation mode. Button 1 single, button 2 live. "
+                    "Triple-press button 3 to exit.",
+                    valid=("1", "2"))
+                input_method = {"1": "voice", "2": "live"}.get(choice)
                 if input_method is None:
                     # A terminal EOF cannot be retried usefully.
                     return
@@ -1047,9 +1246,8 @@ def mode_translate():
                     _translate_once(input_method, buttons)
                     buttons.check_exit()
                     repeat = _translation_choice(buttons,
-                        "Would you like another translation using the same input method? "
-                        "Press button 1 for yes, or button 2 to choose audio, Morse, or live. "
-                        "Press button 3 three times to return to the main menu.",
+                        "Would you like another translation? "
+                        "Button 1 yes, button 2 switch mode.",
                         valid=("1", "2"))
                     if repeat != "1":
                         break
@@ -1081,8 +1279,8 @@ def _translate_once(input_method, buttons):
         print("  Button 2 → English <-> Hindi")
         print("  Button 3 → Hindi <-> Gujarati")
         pair_choice = choose(
-            "Live conversation mode. Press button 1 for English and Gujarati, "
-            "button 2 for English and Hindi, or button 3 for Hindi and Gujarati."
+            "Live pair. Button 1 English Gujarati, "
+            "2 English Hindi, 3 Hindi Gujarati."
         )
         if pair_choice not in ("1", "2", "3"):
             speak("No language pair selected. Live translation cancelled.")
@@ -1095,8 +1293,7 @@ def _translate_once(input_method, buttons):
         }[pair_choice]
 
         speak(
-            f"Connecting live conversation interpreter for {pair_name}. Please wait. "
-            "Press button 3 three times to leave translation, or press Enter to end this conversation.",
+            f"Connecting {pair_name}. Triple-press button 3 or press Enter to stop.",
             block=True
         )
 
@@ -1133,8 +1330,7 @@ def _translate_once(input_method, buttons):
     def _choose_translation_direction() -> tuple[str, str] | None:
         print("\n  Source language: 1=English, 2=Hindi, 3=Gujarati")
         source_choice = choose(
-            "Choose the source language. Press button 1 for English, "
-            "button 2 for Hindi, or button 3 for Gujarati."
+            "Choose the source language. Button 1 English, 2 Hindi, 3 Gujarati."
         )
         if source_choice not in languages:
             return None
@@ -1143,8 +1339,7 @@ def _translate_once(input_method, buttons):
         speak(f"Source language: {source_name}.", block=True)
         print("  Target language: 1=English, 2=Hindi, 3=Gujarati")
         target_choice = choose(
-            "Choose the target language. Press button 1 for English, "
-            "button 2 for Hindi, or button 3 for Gujarati."
+            "Target language. Button 1 English, 2 Hindi, 3 Gujarati."
         )
         if target_choice not in languages:
             return None
@@ -1286,9 +1481,8 @@ def _translate_once(input_method, buttons):
 
     def choose_output():
         choice = _translation_choice(buttons,
-            "Your result is ready. Press button 1 to hear it in the earphones, "
-            "or button 2 to hear it on the speaker. "
-            "Press button 3 three times to leave translation.", valid=("1", "2"))
+            "Your result is ready. Button 1 earphones, button 2 speaker.",
+            valid=("1", "2"))
         return {"1": "PRIVATE", "2": "NORMAL"}.get(choice)
 
     try:
@@ -1346,19 +1540,14 @@ def mode_gesture():
         _speak("Gesture mode needs the Pico buttons or an attached keyboard.")
         return
     if buttons:
-        _speak("Gesture mode. Open palm for O C R, two fingers for voice, "
-               "one finger for object detection, three fingers for G P S, "
-               "or a closed fist to leave. "
-               "Hold the shape, then press button 1 to use it. "
-               "Press button 2 to hear what I can see. "
-               "Press button 3 to leave gesture mode.", block=True)
+        _speak("Gesture mode. Palm O C R, 2 fingers voice, "
+               "1 object, 3 G P S, fist exit. "
+               "Button 1 select, 2 preview, 3 exit.", block=True)
         _drain_button_messages()
     else:
-        _speak("Gesture mode. Open palm for O C R, two fingers for voice, "
-               "one finger for object detection, three fingers for G P S, "
-               "or a closed fist to leave. "
-               "Press Enter to use the shape you are holding, "
-               "type 2 to hear what I can see, or type 3 to leave.", block=True)
+        _speak("Gesture mode. Palm O C R, 2 fingers voice, "
+               "1 object, 3 G P S, fist exit. "
+               "Enter select, 2 preview, 3 exit.", block=True)
 
     active_action = None
     camera_failed = False
@@ -1455,6 +1644,9 @@ def mode_gesture():
                 if buttons:
                     try:
                         pressed = _morse_serial_singleton.wait_for_raw_button(timeout=0.5)
+                    except LiveAIRequested:
+                        stop_gesture.set()
+                        return
                     except Exception as e:
                         logger.debug(f"Button read error in gesture watcher: {e}")
                         continue
@@ -1561,12 +1753,12 @@ def mode_object_detection():
         return
 
     if _morse_serial_singleton is not None:
-        _speak("Object detection is ready. Press button 3 to stop.", block=True)
+        _speak("Object detection ready. Button 3 to stop.", block=True)
         # Mode selection and model-loading traffic must never stop a newly
         # started detector. Only events arriving after this drain count.
         _drain_button_messages()
     else:
-        _speak("Object detection is ready. Press Enter to stop.", block=True)
+        _speak("Object detection ready. Enter to stop.", block=True)
 
     import time
 
@@ -1592,6 +1784,9 @@ def mode_object_detection():
                         stop_detection.set()
                         return
                     continue
+                except LiveAIRequested:
+                    stop_detection.set()
+                    return
                 except Exception as e:
                     logger.debug(f"Button read error while stopping detection: {e}")
             if _STDIN_IS_TTY:
@@ -1649,7 +1844,7 @@ def mode_gps():
         return
     remote_action = _remote_param("action")
     choice = "1" if remote_action == "location" else ("2" if remote_action == "route" else _select_with_buttons(("1", "2"),
-        "Press button 1 for your location, or button 2 for a route summary."))
+        "G P S. Button 1 location, button 2 route."))
     try:
         if choice == "1":
             location = _modules["gps"].get_location()
@@ -1669,7 +1864,7 @@ def mode_gps():
                 _speak_voice_failure()
                 return
             confirmation = "1" if _remote_param("destination") else _select_with_buttons(("1", "2"),
-                f"Route summary for {destination}. Press button 1 to confirm, or button 2 to cancel.")
+                f"Route to {destination}. Button 1 confirm, button 2 cancel.")
             if confirmation == "1":
                 route_text = _modules["gps"].get_directions(destination)
                 _publish_mode_event("RESULT", {"mode": "7", "destination": destination, "route": route_text})
@@ -1789,12 +1984,12 @@ BANNER = """
 ║          🦯 BlindAssist — Accessible Terminal 🦯          ║
 ║     CSR / Infineon 2025 — Dhruv Vaghela & Dax Patel      ║
 ╠═══════════════════════════════════════════════════════════╣
-║  Tap the DIGIT in Morse on the buttons (or type the       ║
-║  number if testing on a laptop):                          ║
+║  Pico buttons:  Button 1 → Back   Button 2 → Next         ║
+║                 Button 3 → Select                         ║
+║  (Or type mode number, 0=quit if testing on a laptop):    ║
 ║                                                             ║
-║  1 → OCR Scan       2 → Morse Type      3 → Voice Ask     ║
-║  4 → Translate      5 → Gesture         6 → Object Det.   ║
-║  7 → GPS            8 → Confidential    9 → Math Solver   ║
+║  1 → OCR Scan       3 → Ask Assistant   4 → Translate     ║
+║  5 → Gesture        6 → Object Det.     7 → GPS           ║
 ║  0 → Shutdown (asks you to double-press Button 3 first)   ║
 ╚═══════════════════════════════════════════════════════════╝
 """
@@ -1802,7 +1997,7 @@ BANNER = """
 MODE_MAP = {
     '1': mode_ocr_scan,
     '2': mode_morse_type,
-    '3': mode_voice_ask,
+    '3': mode_ask_assistant,
     '4': mode_translate,
     '5': mode_gesture,
     '6': mode_object_detection,
@@ -1811,10 +2006,81 @@ MODE_MAP = {
     '9': mode_math_solver,
 }
 
+_MENU_LABELS = {
+    '1': "OCR mode",
+    '2': "Morse type mode",
+    '3': "Ask assistant",
+    '4': "Translate mode",
+    '5': "Gesture mode",
+    '6': "Object detection mode",
+    '7': "GPS mode",
+    '8': "Confidential mode",
+    '9': "Math solver mode",
+    '0': "Shutdown",
+}
+
+_DEFAULT_ENABLED_MODES = ["1", "3", "4", "5", "6", "7"]
+_CAROUSEL_MODES = ("1", "3", "4", "5", "6", "7")
+
+
+def _get_menu_items():
+    """Return ordered (choice, spoken_label) pairs for active menu modes plus Shutdown."""
+    enabled = _settings.get("enabled_modes", _DEFAULT_ENABLED_MODES)
+    items = [(key, _MENU_LABELS[key]) for key in _CAROUSEL_MODES if key in enabled]
+    items.append(('0', _MENU_LABELS['0']))
+    return items
+
+
+def _stop_menu_speech():
+    """Interrupt active menu speech so the newly focused item speaks immediately."""
+    if _has("tts") and hasattr(_modules["tts"], "stop"):
+        try:
+            _modules["tts"].stop()
+        except Exception as e:
+            logger.debug(f"Could not stop menu speech: {e}")
+
+
+def _browse_menu_with_buttons(timeout=120):
+    """Navigate the main menu using 3 physical buttons: 1=Back, 2=Next, 3=Select."""
+    items = _get_menu_items()
+    if not items:
+        return None
+
+    _drain_button_messages()
+    prompt = "Main menu. 1 back, 2 next, 3 select."
+    controller = globals().get("_live_ai_controller")
+    if controller is not None:
+        prompt += f" Live AI: press 3 {controller.config.trigger_count} times."
+    _speak(prompt)
+
+    current_index = None
+    while True:
+        button = _morse_serial_singleton.wait_for_raw_button(timeout=timeout)
+        if button is None:
+            return None
+
+        if button == 2:
+            current_index = 0 if current_index is None else (current_index + 1) % len(items)
+            _stop_menu_speech()
+            _speak(items[current_index][1])
+        elif button == 1:
+            current_index = (len(items) - 1) if current_index is None else (current_index - 1) % len(items)
+            _stop_menu_speech()
+            _speak(items[current_index][1])
+        elif button == 3:
+            if current_index is None:
+                _stop_menu_speech()
+                _speak("Press button 2 for next, or button 1 for back.")
+                continue
+            choice, label = items[current_index]
+            _stop_menu_speech()
+            _speak(f"Opening {label}." if choice != '0' else "Shutdown selected.")
+            return choice
+
 
 def _command_capabilities():
     from gateway.command_models import ModeCapability
-    enabled = _settings.get("enabled_modes", ["1", "2", "3", "4", "5", "6", "8", "9"])
+    enabled = _settings.get("enabled_modes", _DEFAULT_ENABLED_MODES)
     required = {"1": ("ocr",), "2": ("ai_query",), "3": ("voice", "ai_query"),
                 "4": ("translator",), "5": ("gesture",), "6": ("objdetect",),
                 "7": ("gps",), "8": ("privacy",), "9": ("mathsolver",)}
@@ -1911,7 +2177,7 @@ def _execute_broker_request(request):
         if request.parameters["mode"] not in MODE_MAP:
             outcome, code = OperationState.FAILED, "UNKNOWN_MODE"
             return None
-        if request.parameters["mode"] not in _settings.get("enabled_modes", list("12345689")):
+        if request.parameters["mode"] not in _settings.get("enabled_modes", _DEFAULT_ENABLED_MODES):
             outcome, code = OperationState.FAILED, "MODE_DISABLED"
             return None
         if _active_request_params.get("privacy") == "PRIVATE" and not current_policy().private:
@@ -1975,7 +2241,7 @@ def _physical_mode_request(choice):
 
 def run_mode(choice):
     global _mode_execution_depth, _mode_failed
-    if threading.current_thread() is not _mode_execution_thread:
+    if _command_broker is not None and threading.current_thread() is not _mode_execution_thread:
         raise RuntimeError("Modes must execute in the terminal's designated context")
     if _mode_execution_depth == 0 and _command_broker is not None and _dispatching_request_id is None:
         return _physical_mode_request(choice)
@@ -1994,7 +2260,7 @@ def _run_mode(choice):
     from modules.privacy_policy import session_active
     if choice not in MODE_MAP:
         return
-    enabled = _settings.get("enabled_modes", ["1", "2", "3", "4", "5", "6", "8", "9"])
+    enabled = _settings.get("enabled_modes", _DEFAULT_ENABLED_MODES)
     if choice not in enabled:
         _speak("This feature is not enabled in this device profile.", block=True)
         return
@@ -2011,12 +2277,61 @@ def _run_mode(choice):
         if _has("voice") and hasattr(_modules["voice"], "clear_private_recordings"):
             _modules["voice"].clear_private_recordings()
 
+
 def _cooperative_menu_choice():
-    """One queue consumer, only at the main menu; partial input lives across polls."""
+    """One queue consumer, only at the main menu; supports carousel & Morse digits."""
     from gateway.input_arbiter import InputArbiter
     import select
     arbiter = InputArbiter(_settings.get("morse_menu_symbol_gap_seconds", 5), clock=time.monotonic)
     serial, broker = _morse_serial_singleton, _command_broker
+    use_carousel = (serial is not None and hasattr(serial, "wait_for_raw_button")
+                    and not _settings.get("morse_digit_menu", False))
+    if use_carousel:
+        items = _get_menu_items()
+        if not items:
+            return None
+        _drain_button_messages()
+        prompt = "Main menu. 1 back, 2 next, 3 select."
+        controller = globals().get("_live_ai_controller")
+        if controller is not None:
+            prompt += f" Live AI: press 3 {controller.config.trigger_count} times."
+        _speak(prompt)
+        current_index = None
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            button = serial.wait_for_raw_button(timeout=0.1)
+            if button == 2:
+                current_index = 0 if current_index is None else (current_index + 1) % len(items)
+                _stop_menu_speech()
+                _speak(items[current_index][1])
+                deadline = time.monotonic() + 120
+                continue
+            if button == 1:
+                current_index = (len(items) - 1) if current_index is None else (current_index - 1) % len(items)
+                _stop_menu_speech()
+                _speak(items[current_index][1])
+                deadline = time.monotonic() + 120
+                continue
+            if button == 3:
+                if current_index is None:
+                    _stop_menu_speech()
+                    _speak("Press button 2 for next, or button 1 for back.")
+                    deadline = time.monotonic() + 120
+                    continue
+                choice, label = items[current_index]
+                _stop_menu_speech()
+                _speak(f"Opening {label}." if choice != '0' else "Shutdown selected.")
+                return choice
+            if broker is not None:
+                try:
+                    broker.update_capabilities(_command_capabilities())
+                    request = broker.take_next(allow_dispatch=True)
+                    if request is not None:
+                        return request
+                except Exception:
+                    _disable_command_dispatcher()
+                    broker = None
+        return None
     if serial is not None:
         _speak("Enter a five-press Morse code. Button 1 is dot; button 2 is dash. "
                "Keep pauses under five seconds.")
@@ -2053,25 +2368,14 @@ def _cooperative_menu_choice():
                 broker = None  # Retain this arbiter's partial physical digit.
     return None
 
-
 def _get_menu_choice():
-    """
-    FIX: reads a single hands-free Morse DIGIT from the Pico W when it's
-    connected (1-9 select a mode, 0 starts the shutdown-confirmation
-    flow). Digits are used instead of letters because every Morse digit
-    is exactly 5 dots/dashes long while every letter is 1-4 symbols long
-    — there is no possible confusion with letters typed inside a
-    sentence in Mode 2 or Mode 9, even if that sentence contains the
-    digit itself as content (e.g. typing "5" as part of a math problem
-    happens inside a completely separate program state from the menu).
-    Falls back to typing a number on a keyboard only when no Pico W is
-    available (e.g. laptop development).
-    """
+    """Browse enabled modes cooperatively with remote broker commands."""
     if _command_broker is not None:
         return _cooperative_menu_choice()
     if _morse_serial_singleton is not None:
-        _speak("Enter a five-press Morse code. Button 1 is dot; button 2 is dash. "
-               "Keep pauses under five seconds.")
+        if (hasattr(_morse_serial_singleton, "wait_for_raw_button")
+                and not _settings.get("morse_digit_menu", False)):
+            return _browse_menu_with_buttons(timeout=120)
         return _morse_serial_singleton.read_menu_digit(timeout=120)
     return _keyboard_input("Mode (1-9, 0=quit): ", default=None)
 
@@ -2079,6 +2383,31 @@ def _get_menu_choice():
 def _has_any_input_device() -> bool:
     """True if the user can actually drive the menu at all."""
     return _morse_serial_singleton is not None or _STDIN_IS_TTY
+
+
+def _stop_normal_audio():
+    for name in ("voice", "tts"):
+        module = _modules.get(name)
+        if module is not None and hasattr(module, "stop"):
+            try:
+                module.stop()
+            except Exception:
+                logger.warning("Could not stop %s audio for Live AI.", name)
+
+
+def _setup_live_ai():
+    global _live_ai_controller
+    from services.live_ai_controls import LiveAIConfig, LiveAIController
+    try:
+        config = LiveAIConfig.from_settings(_settings)
+        if config.enabled and _morse_serial_singleton is not None:
+            _live_ai_controller = LiveAIController(
+                _morse_serial_singleton, config, _speak, _stop_normal_audio)
+            _live_ai_controller.start()
+            logger.info("Live AI gesture enabled: Button 3, %s presses within %s seconds.",
+                        config.trigger_count, config.trigger_window)
+    except Exception as error:
+        logger.warning("Live AI setup unavailable (%s).", type(error).__name__)
 
 def main():
     from modules.config_loader import load_settings
@@ -2123,6 +2452,7 @@ def main():
         shutdown()
         return 1
 
+    _setup_live_ai()
     _initialize_command_dispatcher()
     _initialize_terminal_ipc()
     running = True
@@ -2157,7 +2487,14 @@ def main():
                 # single tap. Modes 1-9 don't need this — you can always just
                 # return to the menu from them.
                 if _morse_serial_singleton is not None:
-                    _speak("Shutdown requested. Double-press button 3 within 5 seconds to confirm, or wait to cancel.")
+                    # Drop stale presses before speaking, then block until the
+                    # prompt finishes so the 5-second confirmation window does
+                    # not expire while TTS is still reading the instructions.
+                    _drain_button_messages()
+                    _speak(
+                        "Double-press button 3 to shut down.",
+                        block=True,
+                    )
                     confirmed = _morse_serial_singleton.wait_for_confirm(timeout=5)
                 else:
                     ans = (_keyboard_input("Confirm shutdown? (y/n): ", default="") or "").lower()
@@ -2179,6 +2516,16 @@ def main():
             else:
                 _speak("Invalid selection. Choose a digit 1 to 9, or 0 to shut down.")
 
+        except LiveAIRequested:
+            if _live_ai_controller is not None:
+                # A fresh five-click gesture during the ended prompt belongs
+                # to the next session, not an uncaught control exception.
+                while _live_ai_controller.router.requested.is_set():
+                    try:
+                        _live_ai_controller.run_pending()
+                    except LiveAIRequested:
+                        continue
+            consecutive_empty = 0
         except (EOFError, KeyboardInterrupt):
             running = False
 
@@ -2186,7 +2533,7 @@ def main():
     return 0
 
 def shutdown():
-    global _shutdown_done
+    global _shutdown_done, _live_ai_controller
     if _shutdown_done:
         return
     _shutdown_done = True
@@ -2200,6 +2547,12 @@ def shutdown():
             logger.warning("Internal dispatcher cleanup could not finish.")
 
     logger.info("Shutting down...")
+    controller, _live_ai_controller = _live_ai_controller, None
+    if controller is not None:
+        try:
+            controller.close()
+        except Exception as error:
+            logger.warning("Live AI shutdown incomplete (%s).", type(error).__name__)
     # Cancel old speech before cleanup or a goodbye can queue behind it.
     # SIGINT also reaches aplay; mark this as cancellation before its worker
     # interprets the interrupted write as a device failure and retries.
