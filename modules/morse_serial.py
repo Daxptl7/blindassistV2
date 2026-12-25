@@ -39,8 +39,10 @@ can actually be TOLD the buttons stopped working.
 """
 
 import glob
+import errno
 import json
 import logging
+import os
 import queue
 import threading
 import time
@@ -111,6 +113,23 @@ def find_pico_port():
     return candidates[0]
 
 
+def _open_pico_serial(port, baudrate):
+    """Honor the standby listener's POSIX lock before touching the Pico port."""
+    options = {"timeout": 1}
+    if os.name == "posix":
+        options["exclusive"] = True
+    try:
+        return serial.Serial(port, baudrate, **options)
+    except serial.SerialException as error:
+        if getattr(error, "errno", None) in (errno.EAGAIN, errno.EWOULDBLOCK):
+            raise serial.SerialException(
+                error.errno,
+                f"Pico port {port} is already in use. Close the other reader, or "
+                "start BlindAssist through the standby listener instead of launching a second copy."
+            ) from error
+        raise
+
+
 class MorseSerial:
     def __init__(self, baudrate: int = 115200, on_state_change=None):
         """
@@ -123,8 +142,9 @@ class MorseSerial:
         self.baudrate = baudrate
         self.on_state_change = on_state_change
         self.port = find_pico_port()
-        self.ser = serial.Serial(self.port, baudrate, timeout=1)
+        self.ser = _open_pico_serial(self.port, baudrate)
         self.message_queue = queue.Queue()
+        self._message_router = None
         self.running = True
         self.current_word = ""
         self._connected = True
@@ -169,6 +189,9 @@ class MorseSerial:
             logger.error(msg)
             print(f"[morse_serial] {msg}")
         self._set_connected(False, text)
+        router = getattr(self, "_message_router", None)
+        if router is not None:
+            router.accept("READY")
 
     def _mark_up(self):
         """Called after a clean read — the link is healthy."""
@@ -193,7 +216,7 @@ class MorseSerial:
         self.ser = None
         try:
             self.port = find_pico_port()
-            self.ser = serial.Serial(self.port, self.baudrate, timeout=1)
+            self.ser = _open_pico_serial(self.port, self.baudrate)
             try:
                 self.ser.reset_input_buffer()
             except Exception:
@@ -228,7 +251,11 @@ class MorseSerial:
 
                 line = raw_bytes.decode("utf-8", errors="ignore").strip()
                 if line:
-                    self.message_queue.put(line)
+                    router = getattr(self, "_message_router", None)
+                    if router is None:
+                        self.message_queue.put(line)
+                    else:
+                        router.accept(line)
                     self._mark_up()
                     backoff = RECONNECT_BACKOFF_START
             except Exception as e:
@@ -249,10 +276,28 @@ class MorseSerial:
 
     def get_message(self, timeout=None):
         """Blocking or non-blocking read of the next raw message, e.g. 'LETTER:A'."""
+        router = getattr(self, "_message_router", None)
+        if router is not None:
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while self.running:
+                router.raise_if_requested()
+                remaining = .05 if deadline is None else min(.05, deadline - time.monotonic())
+                try:
+                    message = self.message_queue.get(timeout=max(0, remaining))
+                    router.raise_if_requested()
+                    return message
+                except queue.Empty:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return None
+            return None
         try:
             return self.message_queue.get(timeout=timeout)
         except queue.Empty:
             return None
+
+    def set_message_router(self, router):
+        """Attach a gesture filter to this reader; never open another port."""
+        self._message_router = router
 
     def wait_for_raw_button(self, timeout=8):
         """
@@ -390,18 +435,28 @@ class MorseSerial:
     def wait_for_confirm(self, timeout=5):
         """
         SAFETY GATE for destructive actions (shutdown): waits for a
-        CONFIRM message (double-press of Button 3, the same gesture used
-        to send a typed sentence) within `timeout` seconds. Returns True
-        if confirmed, False if the window expired (i.e. treat as
-        cancelled — nothing destructive happens on a timeout or a
-        single accidental tap).
+        double-press of Button 3 within `timeout` seconds — either a firmware
+        CONFIRM message or two RAW:3 press events (so normal-paced double
+        clicks slower than the firmware's 500 ms window still confirm).
+        Returns True if confirmed, False if the window expired (i.e. treat as
+        cancelled — nothing destructive happens on a timeout or a single tap).
         """
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            remaining = deadline - time.time()
+        router = getattr(self, "_message_router", None)
+        clock = time.monotonic if router is not None else time.time
+        deadline = clock() + timeout
+        # Gesture reservation must not discard a confirmation physically made
+        # within the original window. Replayed events retain their timestamps.
+        release_deadline = deadline + (router.config.trigger_window if router is not None else 0)
+        raw3_count = 0
+        while clock() < release_deadline:
+            remaining = release_deadline - clock()
             msg = self.get_message(timeout=max(0.1, remaining))
-            if msg == "CONFIRM":
-                return True
+            if msg in ("CONFIRM", "RAW:3") and getattr(msg, "timestamp", clock()) <= deadline:
+                if msg == "CONFIRM":
+                    return True
+                raw3_count += 1
+                if raw3_count >= 2:
+                    return True
         return False
 
     def close(self):

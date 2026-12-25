@@ -119,6 +119,50 @@ class TTSDeviceLifecycleTests(unittest.TestCase):
             self.assertIsNone(tts._validate_device("plughw:2,0", "Earphone", 0,
                                                   avoid="plughw:0,0"))
 
+    def test_connected_earphone_overrides_speaker_and_blocks_speaker_fallback(self):
+        with mock.patch.object(tts, "IS_MACOS", False), \
+                mock.patch.object(tts, "SPEAKER_DEVICE", "plughw:3,0"), \
+                mock.patch.object(tts, "EARPHONE_DEVICE", "plughw:2,0"), \
+                mock.patch.object(tts, "_alsa_playback_devices", return_value=["plughw:2,0", "plughw:3,0"]):
+            self.assertEqual(tts.connected_earphone_device(), "plughw:2,0")
+            self.assertEqual(tts.resolve_output_device(None), "plughw:2,0")
+            self.assertEqual(tts.resolve_output_device("plughw:3,0"), "plughw:2,0")
+
+            self.manager._speaking = threading.Event()
+            self.manager._generation = 0
+            with mock.patch.object(self.manager, "_synthesize", return_value=(b"wav", "wav")), \
+                    mock.patch.object(self.manager, "_play_routed", return_value=True) as routed, \
+                    mock.patch.object(self.manager, "_play_pygame") as pg_play, \
+                    mock.patch.object(self.manager, "_play_system") as sys_play:
+                self.assertTrue(self.manager._deliver("Menu prompt", "en", "plughw:3,0"))
+            routed.assert_called_once_with(b"wav", "wav", "plughw:2,0")
+            pg_play.assert_not_called()
+            sys_play.assert_not_called()
+
+            with mock.patch.object(self.manager, "_synthesize", return_value=(b"wav", "wav")), \
+                    mock.patch.object(self.manager, "_play_routed", return_value=False), \
+                    mock.patch.object(self.manager, "_play_pygame") as pg_play, \
+                    mock.patch.object(self.manager, "_play_system") as sys_play, \
+                    mock.patch.object(self.manager, "_play_pyttsx3_direct") as direct:
+                with self.assertRaises(tts.AudioRoutingError):
+                    self.manager._deliver("Menu prompt", "en", "plughw:3,0")
+            pg_play.assert_not_called()
+            sys_play.assert_not_called()
+            direct.assert_not_called()
+
+    def test_earcons_route_strictly_to_connected_earphones(self):
+        proc = mock.Mock(returncode=0)
+        with mock.patch.object(tts, "resolve_output_device", return_value="plughw:3,0"), \
+                mock.patch.object(tts, "connected_earphone_device", return_value="plughw:3,0"), \
+                mock.patch.object(tts.shutil, "which", return_value="/usr/bin/aplay"), \
+                mock.patch.object(tts.subprocess, "run", return_value=proc) as run_cmd:
+            for kind in ("ready", "thinking", "error"):
+                self.assertTrue(tts.play_earcon(kind))
+        self.assertEqual(run_cmd.call_count, 3)
+        self.assertTrue(all(c.args[0][:4] == ["/usr/bin/aplay", "-q", "-D", "plughw:3,0"]
+                            for c in run_cmd.call_args_list))
+        self.assertFalse(tts.play_earcon("unknown"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -57,7 +57,12 @@ enable_bone_conduction = enable_earphone
 
 
 def enable_speaker():
-    """Routes audio strictly to the main 3W speaker (Normal)."""
+    """Routes audio to the main speaker unless earphones are connected."""
+    earphone = getattr(tts, "connected_earphone_device", lambda: None)()
+    if earphone:
+        tts.switch_output_device(earphone)
+        print(" 🎧 [EARPHONE OUTPUT] Earphones connected; keeping audio on wired earphones.")
+        return
     tts.use_speaker_output()
     print(" 🔊 [SPEAKER OUTPUT] Prompts use the main speaker.")
 
@@ -88,7 +93,12 @@ def ask_confidentiality(morse_serial=None):
     """Choose this result's audio output; this never chooses processing policy.
 
     PRIVATE/NORMAL are legacy return values for earphones/speaker only.
+    When earphones are connected, all audio stays on the earphones automatically.
     """
+    earphone = getattr(tts, "connected_earphone_device", lambda: None)()
+    if earphone:
+        tts.switch_output_device(earphone)
+        return "PRIVATE"
     # The choice prompt must be audible from the device speaker. It is spoken
     # before the user has selected a destination, so routing it through the
     # private output made the later speaker/earphone choice sound reversed.
@@ -214,27 +224,45 @@ def speak_document_with_privacy_check(
     choose_output=None,
     stop_check=None,
     before_play=None,
+    on_interrupt=None,
 ):
     """Read one completed result using per-utterance audio routing.
 
     Every chunk of a long result uses the chosen output. The global output
     and processing policy are never changed by the result's route.
+    An optional interruption callback returns True to skip the rest, or False
+    to repeat the interrupted chunk on the same output.
     """
     chunks = split_text_for_speech(text, max_chars=chunk_chars)
     if not chunks:
         return None
 
-    mode = choose_output() if choose_output else ask_confidentiality(morse_serial)
-    if mode not in ("PRIVATE", "NORMAL"):
-        return None
-    device = tts.require_private_output() if mode == "PRIVATE" else tts.SPEAKER_DEVICE
+    earphone = getattr(tts, "connected_earphone_device", lambda: None)()
+    if earphone and choose_output is None:
+        mode = "PRIVATE"
+        device = earphone
+    else:
+        mode = choose_output() if choose_output else ask_confidentiality(morse_serial)
+        if mode not in ("PRIVATE", "NORMAL"):
+            return None
+        device = earphone if earphone else (
+            tts.require_private_output() if mode == "PRIVATE" else tts.SPEAKER_DEVICE
+        )
     if before_play:
         before_play()
     for chunk in chunks:
-        if speak_fn:
-            speak_fn(chunk, lang=lang_code, block=True, device=device, stop_check=stop_check)
-        else:
-            tts.speak_on_device(chunk, device, lang=lang_code, block=True, stop_check=stop_check)
+        while True:
+            try:
+                if speak_fn:
+                    speak_fn(chunk, lang=lang_code, block=True, device=device, stop_check=stop_check)
+                else:
+                    tts.speak_on_device(chunk, device, lang=lang_code, block=True, stop_check=stop_check)
+                break
+            except tts.SpeechCancelled:
+                if on_interrupt is None or stop_check is None or not stop_check():
+                    raise
+                if on_interrupt():
+                    return mode
     return mode
 
 

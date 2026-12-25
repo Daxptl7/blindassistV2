@@ -694,7 +694,7 @@ class RepairedDefectTests(unittest.TestCase):
             "spoken question", detailed=True, speak_fn=None, flush_fn=None,
         )
         follow_up.assert_called_once()
-        self.assertEqual(follow_up.call_args.args[0], ("1", "2"))
+        self.assertEqual(follow_up.call_args.args[0], ("1", "2", "3"))
         chunks = [call for call in speak.call_args_list if call.kwargs.get("block")]
         self.assertGreater(len(chunks), 1)
         self.assertEqual(" ".join(call.args[0] for call in chunks), answer)
@@ -739,7 +739,7 @@ class RepairedDefectTests(unittest.TestCase):
             "live_translator": live_module,
         }), \
              mock.patch.object(main, "_translation_choice",
-                               side_effect=["3", "1", "2", None]), \
+                               side_effect=["2", "1", "2", None]), \
              mock.patch.object(main, "_button3_stop_signal") as stop, \
              mock.patch.object(main, "_translation_prepare"), \
              mock.patch.object(main, "_speak"):

@@ -9,7 +9,7 @@ producing total silence with no error and no console fallback. That failure
 mode is now impossible: every utterance walks a playback chain and, if every
 audio backend fails, is still printed to the console and logged.
 
-Synthesis:  gTTS (online) → espeak (offline) → pyttsx3 (offline)
+Synthesis:  gTTS (online) → Piper (offline English) → espeak → pyttsx3
 Playback:   pygame → system player (afplay/aplay/mpg123) → pyttsx3 direct → console
 
 Public API (unchanged, plus shutdown/flush):
@@ -150,6 +150,29 @@ def require_private_output(device=None):
             or selected == SPEAKER_DEVICE or selected not in available):
         raise AudioRoutingError("A separate, verified private audio output is required.")
     return selected
+
+
+def connected_earphone_device():
+    """Return the verified earphone ALSA card when connected, else None."""
+    if IS_MACOS:
+        return None
+    candidate = EARPHONE_DEVICE or (
+        None if not _configured_earphone or _configured_earphone == "default"
+        else _configured_earphone
+    )
+    if not candidate or candidate == "default" or candidate == SPEAKER_DEVICE:
+        return None
+    if candidate in _alsa_playback_devices():
+        return candidate
+    return None
+
+
+def resolve_output_device(device: str = None):
+    """Route all speech to earphones whenever earphones are connected."""
+    earphone = connected_earphone_device()
+    if earphone:
+        return earphone
+    return _current_device if device is None else device
 
 # Kept so any caller still using the old name gets the same card.
 BONE_DEVICE = EARPHONE_DEVICE
@@ -477,6 +500,7 @@ class TTSManager:
         self._proc = None            # active CLI player process (for stop())
         self._proc_lock = threading.Lock()
         self._gtts_failed_at = 0.0   # backoff so every line doesn't retry a dead network
+        self._piper_failed_at = 0.0
 
         try:
             import pyttsx3
@@ -505,13 +529,26 @@ class TTSManager:
 
     # ── SYNTHESIS ────────────────────────────────────────────
     def _prepare_audio(self, data: bytes, fmt: str):
-        """Apply speech loudness and online voice tempo before any player."""
+        """Filter speech, then apply loudness and online tempo before routing."""
         settings = self.settings
         gain = float(settings.get("tts_gain", 1.0))
         normalize = settings.get("tts_normalize_enabled", False)
         # Offline synthesis already uses tts_rate. Google returns fixed-rate
         # MP3, so its tempo needs a separate, pitch-preserving adjustment.
         speed = float(settings.get("tts_playback_speed", 1.0)) if fmt == "mp3" else 1.0
+        if settings.get("tts_noise_filter_enabled", False):
+            try:
+                from modules.audio_filters import filter_speech_wav
+
+                wav = _decode_mp3_to_wav(data) if fmt == "mp3" else data
+                if not wav:
+                    raise ValueError("No PCM decoder available for speech filtering")
+                data, fmt = filter_speech_wav(wav), "wav"
+            except Exception as e:
+                # Speech remains available if a decoder or optional audio
+                # dependency is missing. Never change the selected output.
+                logger.warning("Speech noise filter unavailable (%s); using original audio.",
+                               type(e).__name__)
         if gain == 1.0 and not normalize and speed == 1.0:
             return data, fmt
 
@@ -632,13 +669,88 @@ class TTSManager:
             except Exception as e:
                 logger.debug(f"Could not restore default voice: {e}")
 
+    def _synthesize_piper_wav(self, text: str, lang: str = "eng") -> bytes:
+        """Generate local English speech without opening an audio device.
+
+        Use the active Python environment and an already downloaded model.
+        A separate process lets stop() cancel synthesis and keeps Piper's
+        native libraries outside the application process. Text goes through
+        stdin rather than appearing in the process command line or logs.
+        """
+        if str(lang).lower() not in ("en", "eng") or not self.settings.get("piper_enabled", True):
+            return b""
+        configured = self.settings.get(
+            "piper_model_path", "models/piper/en_US-lessac-medium.onnx")
+        if not isinstance(configured, str) or not configured.strip():
+            return b""
+        model = Path(configured).expanduser()
+        if not model.is_absolute():
+            model = BASE_DIR / model
+        if not model.is_file() or not Path(str(model) + ".json").is_file():
+            return b""
+        failed_at = getattr(self, "_piper_failed_at", 0.0)
+        if failed_at and time.time() - failed_at < 30:
+            return b""
+
+        import wave
+
+        generation = getattr(self, "_generation", 0)
+        self._check_cancelled(generation)
+        proc = None
+        try:
+            with tempfile.TemporaryDirectory(prefix="blindassist-piper-") as directory:
+                output = Path(directory) / "speech.wav"
+                command = [sys.executable, "-m", "piper", "-m", str(model),
+                           "-f", str(output), "--length-scale",
+                           str(180.0 / max(80, min(300, self._current_rate)))]
+                try:
+                    with self._proc_lock:
+                        self._check_cancelled(generation)
+                        proc = subprocess.Popen(command, stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                        self._proc = proc
+                    proc.communicate(input=text.encode("utf-8"), timeout=60)
+                    self._check_cancelled(generation)
+                    if proc.returncode != 0:
+                        raise RuntimeError("Piper synthesis failed")
+                    with wave.open(str(output), "rb") as audio:
+                        frames = audio.getnframes()
+                        expected = frames * audio.getnchannels() * audio.getsampwidth()
+                        if not frames or len(audio.readframes(frames)) != expected:
+                            raise ValueError("Piper produced incomplete audio")
+                    data = output.read_bytes()
+                finally:
+                    # Reap the child before its temporary output is removed.
+                    if proc is not None:
+                        if proc.poll() is None:
+                            proc.kill()
+                        proc.communicate()
+                    with self._proc_lock:
+                        if self._proc is proc:
+                            self._proc = None
+            self._piper_failed_at = 0.0
+            logger.info("Offline English speech synthesized with Piper.")
+            return data
+        except SpeechCancelled:
+            raise
+        except Exception as error:
+            self._check_cancelled(generation)
+            self._piper_failed_at = time.time()
+            logger.warning("Piper unavailable (%s); using fallback voice for 30s. "
+                           "Check piper-tts and the downloaded voice model.",
+                           type(error).__name__)
+            return b""
+
     def _synthesize_offline_wav(self, text: str, lang: str = "eng") -> bytes:
-        """Native speech command → pyttsx3 → WAV bytes, or b"".
+        """Piper → native speech command → pyttsx3 → WAV bytes, or b"".
 
         A working `espeak` command must remain usable when pyttsx3 is
         missing, cannot load its driver, or stalls in its platform event loop.
         Generate a file so playback still honours the queued output device.
         """
+        data = self._synthesize_piper_wav(text, lang)
+        if data:
+            return data
         data = _espeak_to_wav(text, self._current_rate, lang)
         if data:
             return data
@@ -836,10 +948,16 @@ class TTSManager:
         try:
             generation = getattr(self, "_generation", 0)
             self._check_cancelled(generation)
+            earphone = connected_earphone_device()
+            if earphone:
+                device_override = earphone
             strict_output = current_policy().private or (
-                bool(device_override) and device_override == EARPHONE_DEVICE)
+                bool(device_override) and device_override in (EARPHONE_DEVICE, earphone))
             if strict_output:
-                device = require_private_output(device_override)
+                device = (
+                    earphone if (earphone and device_override == earphone)
+                    else require_private_output(device_override)
+                )
                 # Earphones choose an output, not a processing policy. Explicit
                 # private API calls already carry a local-only policy; ordinary
                 # results keep their configured online/offline synthesis chain.
@@ -978,7 +1096,7 @@ class TTSManager:
         # immediately switch between speaker and earphone for the next step.
         # Without this snapshot, the worker can play that old message on the
         # newly selected route.
-        queued_device = _current_device if device is None else device
+        queued_device = resolve_output_device(device)
         if current_policy().private:
             queued_device = require_private_output()
         item = _Utterance(str(text), lang, queued_device)
@@ -1154,6 +1272,163 @@ def shutdown():
     """Module-level shutdown. main.py calls this on exit."""
     if _tts_manager is not None:
         _tts_manager.shutdown()
+
+
+def _build_shutter_wav() -> bytes:
+    """Synthesize a crisp two-click camera shutter WAV in memory."""
+    import io
+    import math
+    import random
+    import struct
+    import wave
+
+    rate = 24000
+    rng = random.Random(42)
+    n_samples = int(rate * 0.105)
+    samples = [0.0] * n_samples
+    prev = 0.0
+    hp_noise = []
+    for _ in range(n_samples):
+        w = rng.uniform(-1.0, 1.0)
+        hp_noise.append((w - prev) * 0.5)
+        prev = w
+
+    for i in range(int(rate * 0.024)):
+        t = i / rate
+        env = min(1.0, t / 0.001) * math.exp(-t / 0.0045)
+        samples[i] += 0.70 * env * (0.45 * math.sin(2 * math.pi * 2500 * t) + 0.55 * hp_noise[i])
+
+    c2_start = int(rate * 0.062)
+    for i in range(c2_start, n_samples):
+        t = (i - c2_start) / rate
+        env = min(1.0, t / 0.0008) * math.exp(-t / 0.0055)
+        tone = (
+            0.35 * math.sin(2 * math.pi * 3400 * t)
+            + 0.25 * math.sin(2 * math.pi * 1850 * t)
+            + 0.65 * hp_noise[i]
+        )
+        samples[i] += 0.95 * env * tone
+
+    peak = max(abs(s) for s in samples) or 1.0
+    scale = 28000.0 / peak
+    pcm = struct.pack("<" + "h" * n_samples, *(max(-32767, min(32767, int(s * scale))) for s in samples))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+
+def _build_earcon_wav(kind: str) -> bytes:
+    """Synthesize a gentle non-speech audio cue ('ready', 'thinking', or 'error')."""
+    import io
+    import math
+    import struct
+    import wave
+
+    tones = {
+        "ready": ((660.0, 0.055), (880.0, 0.075)),
+        "thinking": ((520.0, 0.070),),
+        "error": ((440.0, 0.070), (310.0, 0.095)),
+    }.get(kind)
+    if not tones:
+        raise ValueError(f"Unknown earcon kind: {kind!r}")
+
+    rate = 24000
+    gap = int(rate * 0.020)
+    frames = []
+    for idx, (freq, dur) in enumerate(tones):
+        if idx > 0:
+            frames.extend([0] * gap)
+        count = int(rate * dur)
+        fade = max(1, min(count // 4, int(rate * 0.012)))
+        for i in range(count):
+            env = 1.0
+            if i < fade:
+                env = i / fade
+            elif count - i <= fade:
+                env = (count - i) / fade
+            sample = math.sin(2 * math.pi * freq * (i / rate)) * env * 12000.0
+            frames.append(max(-32767, min(32767, int(sample))))
+
+    pcm = struct.pack("<" + "h" * len(frames), *frames)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+
+def _play_wav_asset(wav_path: Path = None, wav_builder=None) -> bool:
+    """Play a short WAV cue on the active output (strictly earphones when connected)."""
+    tmp_path = None
+    try:
+        if wav_path is not None and wav_path.is_file():
+            target = wav_path
+        elif wav_builder is not None:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                tmp.write(wav_builder())
+                tmp_path = tmp.name
+            target = Path(tmp_path)
+        else:
+            return False
+
+        device = resolve_output_device()
+        earphone = connected_earphone_device()
+        if device not in (None, "default"):
+            _release_mixer()
+            aplay = shutil.which("aplay")
+            if aplay:
+                res = subprocess.run(
+                    [aplay, "-q", "-D", device, str(target)],
+                    timeout=3,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if res.returncode == 0:
+                    return True
+        if earphone or current_policy().private:
+            return False
+        data = target.read_bytes()
+        if _tts_manager is not None:
+            if _tts_manager._play_pygame(data, "wav"):
+                return True
+            return _tts_manager._play_system(data, "wav")
+        binary, build_args = _find_player("wav")
+        if binary:
+            res = subprocess.run(
+                build_args(str(target), None),
+                timeout=3,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return res.returncode == 0
+        return False
+    except Exception as e:
+        logger.debug(f"Audio cue skipped: {e}")
+        return False
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def play_shutter_sound() -> bool:
+    """Play a crisp camera shutter click on the active output (earphones if connected)."""
+    return _play_wav_asset(BASE_DIR / "audio" / "shutter.wav", _build_shutter_wav)
+
+
+def play_earcon(kind: str) -> bool:
+    """Play a gentle chime ('ready', 'thinking', or 'error') on the active output."""
+    if kind not in ("ready", "thinking", "error"):
+        return False
+    return _play_wav_asset(None, lambda: _build_earcon_wav(kind))
 
 
 if __name__ == "__main__":

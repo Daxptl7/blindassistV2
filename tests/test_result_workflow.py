@@ -211,6 +211,67 @@ class ResultOutputTests(unittest.TestCase):
         self.assertLess(events.index(("choose_output", None)), events.index(("RESULT_SENTINEL", "earphone")))
         self.assertEqual(events[-1], ("Next menu prompt", "speaker"))
 
+    def test_connected_earphone_routes_all_prompts_and_results_without_speaker(self):
+        main = importlib.import_module("main")
+        from modules import live_audio
+
+        with mock.patch.object(tts, "connected_earphone_device", return_value="plughw:2,0"), \
+                mock.patch.object(tts, "switch_output_device") as switch_dev, \
+                mock.patch.object(tts, "use_speaker_output") as use_speaker, \
+                mock.patch.object(tts, "speak_on_device") as routed, \
+                mock.patch.object(output, "ask_confidentiality") as ask_privacy:
+            output.enable_speaker()
+            use_speaker.assert_not_called()
+            switch_dev.assert_called_once_with("plughw:2,0")
+
+            mode = output.speak_with_privacy_check("Direct earphone result.", "eng")
+            self.assertEqual(mode, "PRIVATE")
+            ask_privacy.assert_not_called()
+            routed.assert_called_once_with(
+                "Direct earphone result.", "plughw:2,0", lang="eng", block=True, stop_check=None
+            )
+
+        with mock.patch.object(tts, "connected_earphone_device", return_value="plughw:2,0"), \
+                mock.patch.object(ai_query, "_say_on_device", return_value=True) as say_ai, \
+                mock.patch.object(ai_query, "_wait_for_route_choice") as wait_choice:
+            self.assertEqual(ai_query.deliver_answer("Answer on earphone"), "earphone")
+            wait_choice.assert_not_called()
+            say_ai.assert_called_once_with("Answer on earphone", "plughw:2,0", None)
+
+        with mock.patch.object(tts, "connected_earphone_device", return_value="plughw:2,0"), \
+                mock.patch.object(live_audio.sys, "platform", "linux"):
+            self.assertEqual(
+                live_audio.configured_device({"speaker_device": "plughw:3,0"}, "output"),
+                "plughw:2,0",
+            )
+
+    def test_unmatched_rag_falls_back_to_general_ai(self):
+        fake_pipeline = mock.Mock()
+        fake_pipeline.retriever.get_relevant_context.return_value = ""
+        fake_pipeline.vector_store.metadata = ["Some indexed OCR page"]
+        with processing_session(PUBLIC), \
+                mock.patch.object(ai_query, "get_rag_pipeline", return_value=fake_pipeline), \
+                mock.patch.object(ai_query, "_ask_groq", return_value="General AI answer") as groq:
+            answer = ai_query.ask_ai("What is the weather today?")
+        self.assertEqual(answer, "General AI answer")
+        groq.assert_called_once()
+
+    def test_device_without_earphones_plays_on_speaker_without_prompting(self):
+        main = importlib.import_module("main")
+        with mock.patch.dict(main._modules, {"privacy": output, "tts": tts}), \
+                mock.patch.object(tts, "IS_MACOS", False), \
+                mock.patch.object(tts, "SPEAKER_DEVICE", "plughw:2,0"), \
+                mock.patch.object(tts, "connected_earphone_device", return_value=None), \
+                mock.patch.object(tts, "_alsa_playback_devices", return_value=["plughw:2,0"]), \
+                mock.patch.object(tts, "speak_on_device") as routed, \
+                mock.patch.object(output, "ask_confidentiality") as ask_privacy:
+            mode = main._deliver_result("Public speaker result.")
+        self.assertEqual(mode, "NORMAL")
+        ask_privacy.assert_not_called()
+        routed.assert_called_once_with(
+            "Public speaker result.", "plughw:2,0", lang="eng", block=True, stop_check=None
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,7 +31,17 @@ def configured_device(settings, kind):
     """Keep index zero; inherit verified Pi routes only on Linux."""
     value = settings.get(f"live_{kind}_device")
     if value is None and sys.platform.startswith("linux"):
-        value = settings.get("mic_device" if kind == "input" else "speaker_device")
+        if kind == "input":
+            value = settings.get("mic_device")
+        else:
+            earphone = None
+            try:
+                from modules import tts
+                fn = getattr(tts, "connected_earphone_device", None)
+                earphone = fn() if callable(fn) else None
+            except Exception:
+                earphone = None
+            value = earphone or settings.get("speaker_device")
     return None if value in (None, "", "default") else value
 
 
@@ -102,6 +112,22 @@ class PlaybackConverter:
                                             self.format.rate, self.state)
         if self.format.channels == 2:
             pcm = np.repeat(np.frombuffer(pcm, dtype="<i2"), 2).astype("<i2").tobytes()
+        return pcm
+
+
+class CaptureConverter:
+    """Convert negotiated microphone audio to streaming 16 kHz mono PCM."""
+    def __init__(self, input_format, gain=1.0):
+        self.format = input_format
+        self.gain = gain
+        self.state = None
+
+    def convert(self, data):
+        pcm = microphone_pcm(data, self.format.channels, self.gain)
+        if self.format.rate != 16000:
+            if audioop is None:
+                raise LiveAudioError("Install audioop-lts for live microphone resampling.")
+            pcm, self.state = audioop.ratecv(pcm, 2, 1, self.format.rate, 16000, self.state)
         return pcm
 
 
