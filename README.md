@@ -1,16 +1,16 @@
 # 👁️ BlindAssist — Accessible Educational & Assistive Terminal
 
-## Android companion and optional gateway
+## Companion gateway (Local Wi-Fi Web & React Native)
 
 This repository includes the standalone Raspberry Pi terminal, the Phase 1 command
-broker, the Phase 2 loopback gateway, and the Android Phase 3 foundation.
-Android currently reports disconnected status; pairing and remote terminal
-control are not implemented. The terminal remains independently usable.
+broker, and the FastAPI gateway (`gateway/`) supporting both loopback IPC and
+local Wi-Fi web / React Native access (Option A: SQLite persistence, user/device
+pairing auth, WebSocket progress/result streaming, and textbook RAG uploads).
+The terminal remains independently usable without running the gateway.
 
-- [Android architecture](docs/MOBILE_PHASE3_ANDROID_ARCHITECTURE.md)
-- [Android accessibility and translations](docs/MOBILE_PHASE3_ACCESSIBILITY.md)
 - [Gateway setup and security](docs/MOBILE_PHASE2_GATEWAY.md)
 - [Gateway API contract](docs/MOBILE_PHASE2_API.md)
+- [Companion accessibility & UI requirements](docs/MOBILE_ARCHITECTURE.md)
 
 [![Project Status](https://img.shields.io/badge/status-device--validation--required-orange.svg)](docs/DEPLOYMENT.md)
 [![Python Version](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.13-blue.svg)](#)
