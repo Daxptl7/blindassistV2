@@ -1,4 +1,8 @@
-# Optional loopback gateway; install separately from the Raspberry Pi terminal.
+# Gateway runtime dependencies (loopback and local Wi-Fi web/React Native API).
 fastapi>=0.127,<0.128
 pydantic>=2.12,<3
 uvicorn>=0.40,<0.41
+PyJWT>=2.8,<3
+bcrypt>=4.0,<6
+websockets>=12,<16
+python-multipart>=0.0.9,<1

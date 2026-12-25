@@ -1,0 +1,11 @@
+# Example Caddy reverse proxy for Option A (Local Wi-Fi HTTPS + WSS on Raspberry Pi)
+# Provides automatic local TLS for browser/React Native clients on the same LAN.
+# Usage:
+#   1. Run terminal: BLINDASSIST_IPC_ENABLED=1 python3 main.py
+#   2. Run gateway:  python3 -m gateway.server --web --host 127.0.0.1 --port 8765
+#   3. Run Caddy:    caddy run --config deploy/Caddyfile.example
+
+blindassist.local, https://192.168.1.50 {
+    tls internal
+    reverse_proxy 127.0.0.1:8765
+}
