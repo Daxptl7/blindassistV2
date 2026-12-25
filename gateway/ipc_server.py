@@ -78,6 +78,13 @@ class IpcServer:
             if receipt is None:
                 raise GatewayError("UNKNOWN_OPERATION", 404)
             data = asdict(receipt)
+        elif request.action == "EVENTS":
+            return self.broker.get_events(
+                request.prefix,
+                since_seq=request.payload.get("since_seq", 0),
+                request_id=request.payload.get("request_id"),
+                limit=request.payload.get("limit", 50),
+            )
         else:
             data = asdict(self.broker.submit(request.command()))
         return request.public_metadata(data)

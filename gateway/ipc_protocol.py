@@ -94,6 +94,22 @@ def validate_command(payload):
     return request
 
 
+def _validate_events_payload(payload):
+    if not set(payload).issubset({"since_seq", "limit", "request_id"}):
+        raise GatewayError("INVALID_REQUEST")
+    if "since_seq" in payload:
+        seq = payload["since_seq"]
+        if type(seq) is not int or seq < 0:
+            raise GatewayError("INVALID_REQUEST")
+    if "limit" in payload:
+        limit = payload["limit"]
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise GatewayError("INVALID_REQUEST")
+    if "request_id" in payload and payload["request_id"] is not None:
+        if not public_id(payload["request_id"]):
+            raise GatewayError("INVALID_REQUEST")
+
+
 @dataclass(frozen=True)
 class IpcRequest:
     action: str
@@ -114,7 +130,7 @@ class IpcRequest:
         action, payload = value["action"], value["payload"]
         if not isinstance(principal, str) or not re.fullmatch(r"[0-9a-f]{16}", principal):
             raise GatewayError("INVALID_REQUEST")
-        if not isinstance(action, str) or action not in {"STATUS", "CAPABILITIES", "SUBMIT", "OPERATION"}:
+        if not isinstance(action, str) or action not in {"STATUS", "CAPABILITIES", "SUBMIT", "OPERATION", "EVENTS"}:
             raise GatewayError("UNSUPPORTED_COMMAND")
         if not isinstance(payload, dict):
             raise GatewayError("INVALID_REQUEST")
@@ -123,6 +139,8 @@ class IpcRequest:
         elif action == "OPERATION":
             if set(payload) != {"request_id"} or not public_id(payload["request_id"]):
                 raise GatewayError("INVALID_REQUEST")
+        elif action == "EVENTS":
+            _validate_events_payload(payload)
         elif payload:
             raise GatewayError("INVALID_REQUEST")
         return cls(action, principal, payload)
