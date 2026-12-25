@@ -10,7 +10,7 @@ from logging.handlers import RotatingFileHandler
 import json
 import threading
 import time
-from modules.privacy_policy import PUBLIC, current_policy, processing_session
+from modules.privacy_policy import PUBLIC, PRIVATE, current_policy, processing_session
 
 from pathlib import Path
 
@@ -67,6 +67,37 @@ _mode_execution_thread = threading.current_thread()
 _mode_execution_depth = 0
 _dispatching_request_id = None
 _mode_failed = False
+_active_request_params = {}
+_active_cancel_event = None
+
+
+def _active_cancel_requested():
+    event = globals().get("_active_cancel_event")
+    return bool(event is not None and event.is_set())
+
+
+def _remote_param(key, default=None):
+    params = globals().get("_active_request_params")
+    return params.get(key, default) if isinstance(params, dict) else default
+
+
+def _publish_mode_event(event_type, data=None, *, is_private=None):
+    broker = globals().get("_command_broker")
+    req_id = globals().get("_dispatching_request_id")
+    if broker is None or not hasattr(broker, "publish_event"):
+        return
+    try:
+        private_flag = current_policy().private if is_private is None else bool(is_private or current_policy().private)
+        params = globals().get("_active_request_params") or {}
+        broker.publish_event(
+            req_id,
+            event_type,
+            mode=params.get("mode") if isinstance(params, dict) else None,
+            data=data,
+            is_private=private_flag,
+        )
+    except Exception:
+        pass
 
 
 def _load_settings() -> dict:
@@ -278,6 +309,8 @@ def _button3_stop_signal(required_presses=None, confirm_stops=False):
     """
     serial = _morse_serial_singleton      # bound once: one reader, one queue
     if serial is None:
+        if globals().get("_active_cancel_event") is not None:
+            return _active_cancel_requested, (lambda: None)
         return None, (lambda: None)
 
     press_limit = _STOP_PRESSES if required_presses is None else int(required_presses)
@@ -327,7 +360,7 @@ def _button3_stop_signal(required_presses=None, confirm_stops=False):
         finished.set()
         watcher.join(timeout=1)
 
-    return stopped.is_set, _cancel
+    return (lambda: stopped.is_set() or _active_cancel_requested()), _cancel
 
 
 def _settle_button_input():
@@ -428,6 +461,8 @@ def _keyboard_input(prompt: str = "", default=None):
 def mode_ocr_scan():
     """Mode 1: OCR Scan → AI → TTS"""
     logger.info("Mode 1: OCR Scan")
+    ocr_lang = _remote_param("lang", "eng")
+    explain_choice = _remote_param("explain")
 
     if not _has("ocr"):
         _speak("OCR module is not available.")
@@ -451,7 +486,7 @@ def mode_ocr_scan():
                 # the newest image while speech plays.
                 _speak(message, block=True)
             text = _modules["ocr"].scan_and_read(
-                lang='eng', speak_fn=guidance_speak, stop_check=stop_check)
+                lang=ocr_lang, speak_fn=guidance_speak, stop_check=stop_check)
             if stop_check and stop_check():
                 text = "OCR scan cancelled."
         except KeyboardInterrupt:
@@ -490,25 +525,32 @@ def mode_ocr_scan():
             return
 
         # The page is processed before asking where to hear this result.
-        try:
-            from modules import confidential_mode as _cm
-            # Safely resolve the morse serial handle -- supports both variable
-            # names used across different versions of this file.
-            _ms_ref = _morse_serial_singleton  # always defined at module level
-            document_mode = _cm.speak_document_with_privacy_check(text, "eng", _ms_ref)
-            if document_mode not in ("PRIVATE", "NORMAL"):
+        if current_policy().private:
+            document_mode = "PRIVATE"
+            _speak("Private O C R scan completed.", block=True)
+            _publish_mode_event("RESULT", {"mode": "1"}, is_private=True)
+        else:
+            try:
+                from modules import confidential_mode as _cm
+                # Safely resolve the morse serial handle -- supports both variable
+                # names used across different versions of this file.
+                _ms_ref = _morse_serial_singleton  # always defined at module level
+                document_mode = _cm.speak_document_with_privacy_check(text, ocr_lang, _ms_ref)
+                if document_mode not in ("PRIVATE", "NORMAL"):
+                    return
+            except Exception as e:
+                # Never leak recognized document text to the public speaker when
+                # privacy routing fails.  The user can safely retry after checking
+                # the earphones/audio devices.
+                logger.error(f"OCR result playback failed: {e}")
+                _speak(
+                    "I read the page, but the selected audio output is unavailable. "
+                    "The document was not spoken. Please check the audio devices "
+                    "and try again."
+                )
                 return
-        except Exception as e:
-            # Never leak recognized document text to the public speaker when
-            # privacy routing fails.  The user can safely retry after checking
-            # the earphones/audio devices.
-            logger.error(f"OCR result playback failed: {e}")
-            _speak(
-                "I read the page, but the selected audio output is unavailable. "
-                "The document was not spoken. Please check the audio devices "
-                "and try again."
-            )
-            return
+            _publish_mode_event("RESULT", {"mode": "1", "lang": ocr_lang, "text": text},
+                                is_private=(document_mode == "PRIVATE"))
 
         logger.info("OCR completed (%s characters).", len(text))
 
@@ -518,18 +560,26 @@ def mode_ocr_scan():
             if _modules["ai_query"].index_text_in_rag(text):
                 logger.info("OCR text indexed into RAG vector store.")
 
-        # The selector drains before speaking, preserves presses during the
-        # prompt, and starts the full response window after speech completes.
-        response = _select_with_buttons(
-            ("1", "2"),
-            "Would you like an explanation? Press button 1 for yes, or button 2 for no.",
-        )
+        if explain_choice is True:
+            response = "1"
+        elif explain_choice is False:
+            response = "2"
+        else:
+            # The selector drains before speaking, preserves presses during the
+            # prompt, and starts the full response window after speech completes.
+            response = _select_with_buttons(
+                ("1", "2"),
+                "Would you like an explanation? Press button 1 for yes, or button 2 for no.",
+            )
         if response == "1":
             _speak("Analyzing...")
             if _has("ai_query"):
                 answer = _ask_ai_cancellable(
                     "Explain this in simple terms for a visually impaired student:",
                     context=text, speak_fn=_speak, flush_fn=_flush_speech)
+                if answer:
+                    _publish_mode_event("RESULT", {"mode": "1", "explanation": answer},
+                                        is_private=(document_mode == "PRIVATE" or current_policy().private))
                 _deliver_result(answer)
             else:
                 _speak("AI module is not available.")
@@ -614,7 +664,9 @@ def mode_morse_type():
     """Mode 2: Type a question via buttons (with live feedback) → AI → TTS"""
     logger.info("Mode 2: Morse Type")
 
-    question = _morse_type_sentence("Type your question on the buttons.")
+    question = _remote_param("prompt")
+    if not question:
+        question = _morse_type_sentence("Type your question on the buttons.")
     if not question:
         _speak("No question received.")
         return
@@ -622,8 +674,13 @@ def mode_morse_type():
     _speak("Thinking...")
     if _has("ai_query"):
         answer = _ask_ai_cancellable(
-            question, speak_fn=_speak, flush_fn=_flush_speech
+            question,
+            detailed=bool(_remote_param("detailed", False)),
+            speak_fn=_speak,
+            flush_fn=_flush_speech,
         )
+        if answer:
+            _publish_mode_event("RESULT", {"mode": "2", "question": question, "answer": answer})
         _deliver_result(answer)
     else:
         _speak("AI module is not available.")
@@ -664,12 +721,21 @@ def mode_voice_ask():
     """Mode 3: spoken questions and button-selected conversational follow-ups."""
     logger.info("Mode 3: Voice Ask")
 
-    if not _has("voice"):
-        _speak("Voice recognition is not available.")
-        return
-
     if not _has("ai_query"):
         _speak("AI module is not available.")
+        return
+
+    remote_prompt = _remote_param("prompt")
+    if remote_prompt:
+        _speak("Thinking...")
+        answer = _ask_ai_cancellable(remote_prompt, detailed=bool(_remote_param("detailed", True)))
+        if answer:
+            _publish_mode_event("RESULT", {"mode": "3", "question": remote_prompt, "answer": answer})
+            _deliver_result(answer)
+        return
+
+    if not _has("voice"):
+        _speak("Voice recognition is not available.")
         return
 
     # Each answer gets a fresh output choice. Prompts remain on the speaker.
@@ -696,6 +762,7 @@ def mode_voice_ask():
         if not answer:
             return
 
+        _publish_mode_event("RESULT", {"mode": "3", "question": question, "answer": answer})
         interrupted = _speak_voice_answer(answer)
         answer_label = "Assistant (playback interrupted)" if interrupted else "Assistant"
         conversation = (
@@ -850,12 +917,16 @@ def _select_with_buttons(valid: tuple, prompt: str,
 
 
 def _translation_speak(buttons, text, **kwargs):
+    if _active_cancel_requested():
+        buttons.exited.set()
     buttons.check_exit()
     try:
-        return _speak(text, stop_check=buttons.exited.is_set, **kwargs)
+        return _speak(text, stop_check=lambda: buttons.exited.is_set() or _active_cancel_requested(), **kwargs)
     finally:
         # TTS raises SpeechCancelled when stop_check fires. Convert that to
         # the session's exit request instead of reporting a runtime failure.
+        if _active_cancel_requested():
+            buttons.exited.set()
         buttons.check_exit()
 
 
@@ -895,10 +966,14 @@ def _translation_process(buttons, operation):
     try:
         result = run_with_feedback(operation,
                                    lambda text: _translation_speak(buttons, text),
-                                   buttons.exited.is_set)
+                                   lambda: buttons.exited.is_set() or _active_cancel_requested())
+        if _active_cancel_requested():
+            buttons.exited.set()
         buttons.check_exit()
         return result
     except ProcessingCancelled:
+        if _active_cancel_requested():
+            buttons.exited.set()
         buttons.check_exit()
     except TimeoutError:
         _translation_speak(buttons, "Processing timed out. Please try again.", block=True)
@@ -934,6 +1009,26 @@ def mode_translate():
     logger.info("Mode 4: Translate")
     if not _has("translator"):
         _speak("Translation module is not available.")
+        return
+
+    remote_text = _remote_param("text")
+    remote_src = _remote_param("from_lang")
+    remote_dest = _remote_param("to_lang")
+    if remote_text and remote_src and remote_dest:
+        translator = _modules["translator"]
+        result = translator.translate_ex(
+            remote_text, from_lang=remote_src, to_lang=remote_dest, privacy=current_policy().private)
+        if result and result.text:
+            _publish_mode_event("RESULT", {
+                "mode": "4",
+                "from_lang": remote_src,
+                "to_lang": remote_dest,
+                "text": remote_text,
+                "translated_text": result.text,
+                "translated": result.translated,
+                "source": result.source,
+            })
+            _deliver_result(result.text, translator.LANG_TO_TTS.get(result.lang, "eng"))
         return
 
     with TranslationButtons(_morse_serial_singleton) as buttons:
@@ -1331,7 +1426,7 @@ def mode_gesture():
         # presses that the OCR or voice mode is waiting for.
         stop_gesture = threading.Event()
         watcher_finished = threading.Event()
-        deadline = time.time() + _GESTURE_MAX_S
+        deadline = time.time() + float(_remote_param("max_seconds") or _GESTURE_MAX_S)
         requests = []
         requests_lock = threading.Lock()
 
@@ -1347,8 +1442,11 @@ def mode_gesture():
         def _watch_for_input(stop_gesture=stop_gesture,
                              watcher_finished=watcher_finished,
                              deadline=deadline):
-            """Button 1 shutter, Button 2 preview, Button 3 leave."""
+            """Button 1 shutter, Button 2 preview, Button 3 / remote cancel leave."""
             while not stop_gesture.is_set() and not watcher_finished.is_set():
+                if _active_cancel_requested():
+                    stop_gesture.set()
+                    return
                 if time.time() > deadline:
                     logger.info("Gesture mode hit its time limit.")
                     stop_gesture.set()
@@ -1475,12 +1573,15 @@ def mode_object_detection():
     last_speak_time = 0
     last_spoken_text = None
     stop_detection = threading.Event()
-    max_seconds = float(_settings.get("object_detection_max_seconds", 120))
+    max_seconds = float(_remote_param("max_seconds") or _settings.get("object_detection_max_seconds", 120))
     started_at = time.time()
 
     def _watch_for_stop():
-        """Background: Button 3/Enter stops; other buttons are ignored."""
+        """Background: Button 3/Enter/remote cancel stops; other buttons are ignored."""
         while not stop_detection.is_set():
+            if _active_cancel_requested():
+                stop_detection.set()
+                return
             if time.time() - started_at > max_seconds:
                 stop_detection.set()
                 return
@@ -1546,25 +1647,33 @@ def mode_gps():
     if not _has("gps"):
         _speak("GPS is unavailable.")
         return
-    choice = _select_with_buttons(("1", "2"),
-        "Press button 1 for your location, or button 2 for a route summary.")
+    remote_action = _remote_param("action")
+    choice = "1" if remote_action == "location" else ("2" if remote_action == "route" else _select_with_buttons(("1", "2"),
+        "Press button 1 for your location, or button 2 for a route summary."))
     try:
         if choice == "1":
             location = _modules["gps"].get_location()
             prefix = "Simulation location. " if location.get("simulated") else "GPS location. "
+            _publish_mode_event("RESULT", {
+                "mode": "7",
+                "address": location["address"],
+                "simulated": bool(location.get("simulated")),
+            })
             _deliver_result(prefix + location['address'])
         elif choice == "2":
             if not _settings.get("navigation_enabled", False):
                 _speak("Walking navigation is not validated and is disabled.", block=True)
                 return
-            destination = _listen_until_stopped("en-IN", prompt="Speak the destination.")
+            destination = _remote_param("destination") or _listen_until_stopped("en-IN", prompt="Speak the destination.")
             if not destination:
                 _speak_voice_failure()
                 return
-            confirmation = _select_with_buttons(("1", "2"),
+            confirmation = "1" if _remote_param("destination") else _select_with_buttons(("1", "2"),
                 f"Route summary for {destination}. Press button 1 to confirm, or button 2 to cancel.")
             if confirmation == "1":
-                _deliver_result(_modules["gps"].get_directions(destination))
+                route_text = _modules["gps"].get_directions(destination)
+                _publish_mode_event("RESULT", {"mode": "7", "destination": destination, "route": route_text})
+                _deliver_result(route_text)
     except Exception:
         logger.warning("GPS request could not finish.")
         _speak("No current GPS location is available. Move to an open area and try again.", block=True)
@@ -1609,32 +1718,33 @@ def mode_math_solver():
         _speak("The verified math solver is not available. Check that SymPy is installed.")
         return
 
-    print("\n[Mode 9 — Math Solver]  input method")
-    print("  Button 1 → Voice input")
-    print("  Button 2 → Type problem on buttons")
-    method = _select_with_buttons(
-        ("1", "2"),
-        "Math Solver. Press button 1 for voice input, or button 2 to type the problem on the buttons.",
-    )
-
-    problem = ""
-    if method == '1':
-        if _has("voice"):
-            problem = _listen_until_stopped("en-IN", prompt="Speak your math problem now.")
-            if not problem:
-                _speak_voice_failure()
-                return
-        else:
-            _speak("Voice module is not available.")
-            return
-    elif method == '2':
-        problem = _morse_type_sentence(
-            "Spell out the problem using words instead of symbols, for example S Q R T for square root, "
-            "or S Q U A R E for squared."
+    problem = _remote_param("problem", "")
+    if not problem:
+        print("\n[Mode 9 — Math Solver]  input method")
+        print("  Button 1 → Voice input")
+        print("  Button 2 → Type problem on buttons")
+        method = _select_with_buttons(
+            ("1", "2"),
+            "Math Solver. Press button 1 for voice input, or button 2 to type the problem on the buttons.",
         )
-    else:
-        _speak("No valid input method selected.")
-        return
+
+        if method == '1':
+            if _has("voice"):
+                problem = _listen_until_stopped("en-IN", prompt="Speak your math problem now.")
+                if not problem:
+                    _speak_voice_failure()
+                    return
+            else:
+                _speak("Voice module is not available.")
+                return
+        elif method == '2':
+            problem = _morse_type_sentence(
+                "Spell out the problem using words instead of symbols, for example S Q R T for square root, "
+                "or S Q U A R E for squared."
+            )
+        else:
+            _speak("No valid input method selected.")
+            return
 
     if not problem or not problem.strip():
         _speak("No problem received.")
@@ -1644,6 +1754,7 @@ def mode_math_solver():
     result = _modules["mathsolver"].solve(problem)
     if result.ok:
         logger.info(f"Math solved locally: kind={result.kind}, exact={result.exact}")
+        _publish_mode_event("RESULT", {"mode": "9", "problem": problem, "spoken": result.spoken, "verified_local": True})
         _deliver_result(result.spoken)
         return
 
@@ -1667,6 +1778,8 @@ def mode_math_solver():
         flush_fn=_flush_speech,
     )
     answer = _modules["mathsolver"].sanitize_ai_answer(answer)
+    if answer:
+        _publish_mode_event("RESULT", {"mode": "9", "problem": problem, "spoken": answer, "verified_local": False})
     _deliver_result(answer or "The A I tutor did not return an answer.")
 
 # ── MAIN LOOP ───────────────────────────────────────────────
@@ -1705,8 +1818,10 @@ def _command_capabilities():
     required = {"1": ("ocr",), "2": ("ai_query",), "3": ("voice", "ai_query"),
                 "4": ("translator",), "5": ("gesture",), "6": ("objdetect",),
                 "7": ("gps",), "8": ("privacy",), "9": ("mathsolver",)}
+    cancellable = {"1", "2", "3", "4", "5", "6", "9"}
     return {mode: ModeCapability(mode, mode in enabled,
-                                module_loaded=all(_has(name) for name in required.get(mode, ())))
+                                module_loaded=all(_has(name) for name in required.get(mode, ())),
+                                cancellation_supported=(mode in cancellable))
             for mode in MODE_MAP}
 
 
@@ -1768,7 +1883,7 @@ def _close_terminal_ipc():
 
 def _execute_broker_request(request):
     """Only this execution context invokes modes; handler results stay local."""
-    global _dispatching_request_id
+    global _dispatching_request_id, _active_request_params, _active_cancel_event
     from gateway.operation_state import OperationState
     broker = _command_broker
     try:
@@ -1785,6 +1900,11 @@ def _execute_broker_request(request):
         _disable_command_dispatcher()
         return None  # A broken admission layer cannot authorize a mode.
     _dispatching_request_id = request.request_id
+    _active_request_params = dict(request.parameters)
+    try:
+        _active_cancel_event = broker.cancellation_event(request.request_id)
+    except Exception:
+        _active_cancel_event = None
     outcome, code = OperationState.COMPLETED, None
     try:
         # Existing run_mode performs the final configuration/policy check.
@@ -1794,8 +1914,14 @@ def _execute_broker_request(request):
         if request.parameters["mode"] not in _settings.get("enabled_modes", list("12345689")):
             outcome, code = OperationState.FAILED, "MODE_DISABLED"
             return None
-        result = run_mode(request.parameters["mode"])
-        if _mode_failed:
+        if _active_request_params.get("privacy") == "PRIVATE" and not current_policy().private:
+            with processing_session(PRIVATE):
+                result = run_mode(request.parameters["mode"])
+        else:
+            result = run_mode(request.parameters["mode"])
+        if _active_cancel_event is not None and _active_cancel_event.is_set() and not _mode_failed:
+            outcome, code = OperationState.CANCELLED, None
+        elif _mode_failed:
             outcome, code = OperationState.FAILED, "MODE_EXECUTION_FAILED"
         return result  # Never copied into the broker, status or logs.
     except (KeyboardInterrupt, SystemExit):
@@ -1809,6 +1935,8 @@ def _execute_broker_request(request):
             logger.error("Mode failure notification unavailable.")
     finally:
         _dispatching_request_id = None
+        _active_request_params = {}
+        _active_cancel_event = None
         try:
             broker.finish(request.request_id, outcome, error_code=code)
         except Exception:

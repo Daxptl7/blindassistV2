@@ -69,10 +69,11 @@ def controller():
     clock = Clock()
     module.__dict__.update({
         "threading": threading, "time": clock, "sys": sys, "BASE_DIR": ROOT,
-        "PUBLIC": PUBLIC, "current_policy": current_policy, "processing_session": processing_session,
+        "PUBLIC": PUBLIC, "PRIVATE": PRIVATE, "current_policy": current_policy, "processing_session": processing_session,
         "_command_broker": None, "_terminal_ipc_server": None,
         "_mode_execution_thread": threading.current_thread(),
         "_mode_execution_depth": 0, "_dispatching_request_id": None, "_mode_failed": False,
+        "_active_request_params": {}, "_active_cancel_event": None,
         "_shutdown_done": False, "_settings": {"enabled_modes": list("12345689")},
         "_modules": {name: mock.Mock() for name in ("ocr", "voice", "ai_query", "morse", "tts",
                      "translator", "gesture", "objdetect", "gps", "privacy", "mathsolver")},
@@ -206,7 +207,7 @@ class MobileDispatchRegressionTests(unittest.TestCase):
                 pool.submit(self.main.run_mode, "1").result()
         self.main.MODE_MAP["1"].assert_not_called()
 
-    def test_pending_cancel_prevents_mode_and_active_cancel_reports_unsupported(self):
+    def test_pending_cancel_prevents_mode_and_active_cancel_signals_cancellation(self):
         self.broker.submit(mobile())
         cancel = lambda identifier: CommandRequest(identifier, Type.CANCEL_OPERATION,
                        Source.FUTURE_MOBILE_REQUEST, {"target_request_id": "mobile-1"})
@@ -217,9 +218,10 @@ class MobileDispatchRegressionTests(unittest.TestCase):
         selected = self.broker.take_next()
         active_cancel = CommandRequest("cancel-active", Type.CANCEL_OPERATION,
                        Source.FUTURE_MOBILE_REQUEST, {"target_request_id": "running"})
-        self.assertEqual(self.broker.submit(active_cancel).error_code, "CANCELLATION_UNSUPPORTED")
+        self.assertEqual(self.broker.submit(active_cancel).state, State.COMPLETED)
+        self.assertEqual(self.broker.get_operation("running").state, State.CANCEL_REQUESTED)
         self.main._execute_broker_request(selected)
-        self.assertEqual(self.broker.get_operation("running").state, State.COMPLETED)
+        self.assertEqual(self.broker.get_operation("running").state, State.CANCELLED)
         self.assertTrue(self.main._object_detection_stop_requested(3))
         self.assertFalse(self.main._object_detection_stop_requested(1))
 
@@ -262,7 +264,11 @@ class MobileDispatchRegressionTests(unittest.TestCase):
         self.assertFalse(next(item for item in caps if item["mode"] == "7")["enabled"])
         self.assertTrue(all(item["hardware_available"] is None and item["hardware_validated"] is None
                             and item["dependencies_available"] is None for item in caps))
-        self.assertTrue(all(not item["cancellation_supported"] for item in caps))
+        by_mode = {item["mode"]: item for item in caps}
+        for cancellable_mode in ("1", "2", "3", "4", "5", "6", "9"):
+            self.assertTrue(by_mode[cancellable_mode]["cancellation_supported"])
+        for non_cancellable_mode in ("7", "8"):
+            self.assertFalse(by_mode[non_cancellable_mode]["cancellation_supported"])
         with self.assertRaises(CommandValidationError):
             CommandRequest("unsafe", Type.START_MODE, Source.FUTURE_MOBILE_REQUEST,
                            {"mode": "1", "function": "shutdown"})
