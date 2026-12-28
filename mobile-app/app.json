@@ -1,0 +1,45 @@
+{
+  "expo": {
+    "name": "BlindAssist",
+    "slug": "blindassist",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "blindassist",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#000000",
+    "splash": {
+      "backgroundColor": "#000000"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.blindassist.companion",
+      "infoPlist": {
+        "NSLocalNetworkUsageDescription": "BlindAssist connects to your BlindAssist terminal over your local Wi-Fi network.",
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        }
+      }
+    },
+    "android": {
+      "package": "com.blindassist.companion",
+      "adaptiveIcon": {
+        "backgroundColor": "#000000"
+      }
+    },
+    "web": {
+      "bundler": "metro"
+    },
+    "plugins": [
+      "expo-secure-store",
+      "expo-document-picker",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ]
+    ]
+  }
+}
