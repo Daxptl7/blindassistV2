@@ -94,6 +94,13 @@ export interface AppStrings {
   themeDark: string;
   themeLight: string;
   disconnect: string;
+  busyAlertTitle: string;
+  busyAlertBody: string;
+  keepRunning: string;
+  terminateMode: string;
+  activeOnDevice: string;
+  stoppingMode: string;
+  cancelNotSupported: string;
 }
 
 export const STRINGS: Record<AppLanguage, AppStrings> = {
@@ -155,6 +162,13 @@ export const STRINGS: Record<AppLanguage, AppStrings> = {
     themeDark: "Dark Glass",
     themeLight: "Light Glass",
     disconnect: "Sign Out & Unpair",
+    busyAlertTitle: "Mode Already Running",
+    busyAlertBody: "{mode} is currently running on the device. You cannot change to another mode until it finishes or you terminate it.",
+    keepRunning: "Keep Running",
+    terminateMode: "Terminate Mode",
+    activeOnDevice: "ACTIVE ON DEVICE",
+    stoppingMode: "Terminating...",
+    cancelNotSupported: "This mode finishes automatically and cannot be cancelled mid-run.",
   },
   hi: {
     appTitle: "ब्लाइंडअसिस्ट साथी",
@@ -214,6 +228,13 @@ export const STRINGS: Record<AppLanguage, AppStrings> = {
     themeDark: "डार्क ग्लास",
     themeLight: "लाइट ग्लास",
     disconnect: "साइन आउट करें",
+    busyAlertTitle: "एक मोड पहले से चालू है",
+    busyAlertBody: "डिवाइस पर {mode} अभी चल रहा है। इसके पूरा होने या समाप्त करने तक आप दूसरा मोड नहीं बदल सकते।",
+    keepRunning: "जारी रखें",
+    terminateMode: "मोड समाप्त करें",
+    activeOnDevice: "डिवाइस पर सक्रिय",
+    stoppingMode: "रोका जा रहा है...",
+    cancelNotSupported: "यह मोड अपने आप पूरा होगा और बीच में रद्द नहीं किया जा सकता।",
   },
   gu: {
     appTitle: "બ્લાઇન્ડઅસિસ્ટ સાથી",
@@ -273,5 +294,12 @@ export const STRINGS: Record<AppLanguage, AppStrings> = {
     themeDark: "ડાર્ક ગ્લાસ",
     themeLight: "લાઇટ ગ્લાસ",
     disconnect: "સાઇન આઉટ કરો",
+    busyAlertTitle: "એક મોડ પહેલેથી ચાલુ છે",
+    busyAlertBody: "ડિવાઇસ પર {mode} હાલમાં ચાલી રહ્યો છે. તે પૂર્ણ થાય અથવા તમે તેને બંધ ન કરો ત્યાં સુધી અન્ય મોડ બદલી શકાશે નહીં.",
+    keepRunning: "ચાલુ રાખો",
+    terminateMode: "મોડ બંધ કરો",
+    activeOnDevice: "ડિવાઇસ પર સક્રિય",
+    stoppingMode: "બંધ થઈ રહ્યું છે...",
+    cancelNotSupported: "આ મોડ આપમેળે પૂર્ણ થશે અને વચ્ચે બંધ કરી શકાતો નથી.",
   },
 };

@@ -271,7 +271,11 @@ function AppShell({
                 client={client}
                 language={language}
                 privacy={privacy}
+                terminalStatus={effectiveStatus}
+                capabilities={capabilities}
+                events={socket.events}
                 lastResult={socket.lastResult}
+                onRefreshStatus={onRefreshStatus}
                 initialSection={interactSection}
               />
             ) : activeTab === "books" ? (

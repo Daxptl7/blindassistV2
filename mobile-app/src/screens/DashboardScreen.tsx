@@ -3,6 +3,7 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import * as Speech from "expo-speech";
 import { ApiClientError, BlindAssistApiClient } from "../api/client";
 import { SocketConnectionState } from "../api/socket";
+import { ActiveModeCard, isTerminalBusy, showBusyModePopup } from "../components/ActiveModeCard";
 import {
   AccessibleButton,
   BentoStatTile,
@@ -116,6 +117,15 @@ export function DashboardScreen({
     : null;
 
   const launchMode = async (mode: string) => {
+    if (isTerminalBusy(terminalStatus)) {
+      showBusyModePopup({
+        terminalStatus,
+        capabilities,
+        language,
+        onTerminate: handleStopActive,
+      });
+      return;
+    }
     const interactMap: Record<string, InteractSection> = {
       "2": "ai",
       "3": "ai",
@@ -140,6 +150,15 @@ export function DashboardScreen({
       setNotice(`Mode ${mode} (${modeNames[mode]}) → ${res.command.state}`);
       onRefreshStatus();
     } catch (err) {
+      if (err instanceof ApiClientError && err.code === "TERMINAL_BUSY") {
+        onRefreshStatus();
+        showBusyModePopup({
+          terminalStatus,
+          capabilities,
+          language,
+          onTerminate: handleStopActive,
+        });
+      }
       setNotice(err instanceof ApiClientError ? `Cannot start mode ${mode}: ${err.code}` : "Command failed.");
     } finally {
       setBusy(false);
@@ -355,15 +374,14 @@ export function DashboardScreen({
         </View>
       </GlassCard>
 
-      {terminalStatus?.active_request_id ? (
-        <AccessibleButton
-          title={t.stopActiveMode}
-          variant="danger"
-          onPress={handleStopActive}
-          disabled={busy}
-          accessibilityHint="Requests cancellation of the currently running terminal mode"
-        />
-      ) : null}
+      <ActiveModeCard
+        terminalStatus={terminalStatus}
+        capabilities={capabilities}
+        events={events}
+        language={language}
+        busy={busy}
+        onTerminate={handleStopActive}
+      />
 
       {notice ? (
         <GlassCard variant="banner" highlightColor={colors.accentBorder}>
@@ -461,24 +479,25 @@ export function DashboardScreen({
           const isInteractive = ["2", "3", "4", "7", "9"].includes(cap.mode);
           const iconName = MODE_ICON_MAP[cap.mode] || "sparkle";
 
+          const isRunning = terminalStatus?.active_mode === cap.mode && isTerminalBusy(terminalStatus);
           return (
             <LiquidPressable
               key={cap.mode}
               disabled={!cap.enabled || busy}
               onPress={() => launchMode(cap.mode)}
-              accessibilityLabel={`Mode ${cap.mode}: ${label}${cap.enabled ? "" : " (Disabled)"}`}
+              accessibilityLabel={`Mode ${cap.mode}: ${label}${isRunning ? " (Running)" : cap.enabled ? "" : " (Disabled)"}`}
               accessibilityState={{ disabled: !cap.enabled || busy }}
             >
               <LiquidSurface
                 radius={22}
                 glassStyle="clear"
                 interactive={cap.enabled && !busy}
-                tintColor={cap.enabled ? colors.glassTint : colors.disabledBg}
+                tintColor={isRunning ? colors.warningBg : cap.enabled ? colors.glassTint : colors.disabledBg}
                 intensity={42}
                 style={[
                   styles.agendaCard,
                   {
-                    borderColor: colors.borderBright,
+                    borderColor: isRunning ? colors.warning : colors.borderBright,
                     opacity: cap.enabled ? 1 : 0.55,
                   },
                 ]}
@@ -486,12 +505,12 @@ export function DashboardScreen({
                 <View
                   style={[
                     styles.agendaIconCircle,
-                    { backgroundColor: cap.enabled ? colors.surfaceAlt : colors.disabledBg },
+                    { backgroundColor: isRunning ? colors.warningBg : cap.enabled ? colors.surfaceAlt : colors.disabledBg },
                   ]}
                 >
                   <GeoIcon
                     name={iconName}
-                    color={cap.enabled ? colors.accent : colors.disabledText}
+                    color={isRunning ? colors.warning : cap.enabled ? colors.accent : colors.disabledText}
                     size={17}
                   />
                 </View>
@@ -499,15 +518,15 @@ export function DashboardScreen({
                   <Text style={[styles.agendaTitle, { color: cap.enabled ? colors.text : colors.disabledText }]}>
                     {label}
                   </Text>
-                  <Text style={sharedStyles.mutedText}>
-                    Mode 0{cap.mode} • {!cap.enabled ? "Unavailable" : isInteractive ? "Interactive input" : `Run (${durationSeconds}s)`}
+                  <Text style={[sharedStyles.mutedText, isRunning ? { color: colors.warning, fontWeight: "700" } : undefined]}>
+                    Mode 0{cap.mode} • {isRunning ? "Running now • Tap for options" : !cap.enabled ? "Unavailable" : isInteractive ? "Interactive input" : `Run (${durationSeconds}s)`}
                   </Text>
                 </View>
                 <View style={styles.agendaRight}>
                   <View
                     style={[
                       styles.agendaDot,
-                      { backgroundColor: cap.enabled ? colors.success : colors.disabledText },
+                      { backgroundColor: isRunning ? colors.warning : cap.enabled ? colors.success : colors.disabledText },
                     ]}
                   />
                   <GeoIcon name="chevron" color={colors.textMuted} size={13} />

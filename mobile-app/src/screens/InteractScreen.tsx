@@ -2,10 +2,18 @@ import React, { useEffect, useState } from "react";
 import { ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import * as Speech from "expo-speech";
 import { ApiClientError, BlindAssistApiClient } from "../api/client";
+import { ActiveModeCard, isTerminalBusy, showBusyModePopup } from "../components/ActiveModeCard";
 import { AccessibleButton, GlassCard, LiquidPressable, LiquidSurface, PillChip } from "../components/AccessibleUI";
 import { STRINGS } from "../i18n/strings";
 import { useAppTheme } from "../theme/accessibility";
-import { AppLanguage, GatewayEvent, PrivacyMode, StartModeParameters } from "../types/api";
+import {
+  AppLanguage,
+  GatewayEvent,
+  ModeCapability,
+  PrivacyMode,
+  StartModeParameters,
+  TerminalStatus,
+} from "../types/api";
 import { formatEventText } from "./DashboardScreen";
 
 export type InteractSection = "ai" | "translate" | "math" | "ocr" | "gps";
@@ -14,7 +22,11 @@ interface InteractScreenProps {
   client: BlindAssistApiClient;
   language: AppLanguage;
   privacy: PrivacyMode;
+  terminalStatus: TerminalStatus | null;
+  capabilities: ModeCapability[];
+  events: GatewayEvent[];
   lastResult: GatewayEvent | null;
+  onRefreshStatus: () => void;
   initialSection?: InteractSection;
 }
 
@@ -30,7 +42,11 @@ export function InteractScreen({
   client,
   language,
   privacy,
+  terminalStatus,
+  capabilities,
+  events,
   lastResult,
+  onRefreshStatus,
   initialSection = "ai",
 }: InteractScreenProps) {
   const { colors, styles: sharedStyles } = useAppTheme();
@@ -52,13 +68,49 @@ export function InteractScreen({
     setSection(initialSection);
   }, [initialSection]);
 
+  const handleTerminateActive = async () => {
+    const activeId = terminalStatus?.active_request_id;
+    if (!activeId) return;
+    setBusy(true);
+    setStatusMsg(null);
+    try {
+      const res = await client.cancelOperation(activeId);
+      const targetState = String(res.command.data?.target_state || res.command.state);
+      setStatusMsg(`Termination requested → ${targetState}`);
+      onRefreshStatus();
+    } catch (err) {
+      setStatusMsg(err instanceof ApiClientError ? `Terminate failed: ${err.code}` : "Terminate failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const dispatch = async (params: StartModeParameters) => {
+    if (isTerminalBusy(terminalStatus)) {
+      showBusyModePopup({
+        terminalStatus,
+        capabilities,
+        language,
+        onTerminate: handleTerminateActive,
+      });
+      return;
+    }
     setBusy(true);
     setStatusMsg(null);
     try {
       const res = await client.startMode(params);
       setStatusMsg(`Submitted (${res.command.request_id}) → ${res.command.state}`);
+      onRefreshStatus();
     } catch (err) {
+      if (err instanceof ApiClientError && err.code === "TERMINAL_BUSY") {
+        onRefreshStatus();
+        showBusyModePopup({
+          terminalStatus,
+          capabilities,
+          language,
+          onTerminate: handleTerminateActive,
+        });
+      }
       setStatusMsg(err instanceof ApiClientError ? `Error: ${err.code}` : "Failed to send command.");
     } finally {
       setBusy(false);
@@ -109,6 +161,15 @@ export function InteractScreen({
           );
         })}
       </LiquidSurface>
+
+      <ActiveModeCard
+        terminalStatus={terminalStatus}
+        capabilities={capabilities}
+        events={events}
+        language={language}
+        busy={busy}
+        onTerminate={handleTerminateActive}
+      />
 
       {section === "ai" ? (
         <GlassCard>
