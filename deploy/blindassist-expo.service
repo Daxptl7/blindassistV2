@@ -1,0 +1,21 @@
+[Unit]
+Description=BlindAssist Expo Mobile App Bundler (Service 2)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+WorkingDirectory=/home/pi/Desktop/BlindAssist/blindassistV2/mobile-app
+Environment=HOME=/home/pi
+Environment=CI=1
+ExecStart=/bin/bash /home/pi/Desktop/BlindAssist/blindassistV2/scripts/start_expo_pi.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

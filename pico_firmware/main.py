@@ -8,6 +8,7 @@ import time
 ACTIVE_LOW = False
 LETTER_GAP_MS = 1500
 LONG_PRESS_MS = 400
+HOLD_3S_MS = 3000
 DOUBLE_PRESS_MS = 500
 DEBOUNCE_MS = 30
 
@@ -33,6 +34,7 @@ class ButtonController:
         self.changed = [0] * 3
         self.pressed = [0] * 3
         self.long_sent = False
+        self.hold3_sent = False
         self.pending_confirm = None
         self.morse_buffer = ""
         self.last_symbol = 0
@@ -58,9 +60,8 @@ class ButtonController:
                         self.last_symbol = now
                     else:
                         self.long_sent = False
+                        self.hold3_sent = False
                 elif index == 2:
-                    # Also classify here if a slow polling iteration skipped
-                    # the long-press threshold while the button was down.
                     if not self.long_sent and self.diff(now, self.pressed[2]) >= LONG_PRESS_MS:
                         self.backspace()
                     if not self.long_sent:
@@ -72,8 +73,9 @@ class ButtonController:
                             self.pending_confirm = now
         if self.stable[2] and not self.long_sent and self.diff(now, self.pressed[2]) >= LONG_PRESS_MS:
             self.backspace()
-        # A second press in progress is allowed to finish before deciding
-        # whether it was a double click or a hold.
+        if self.stable[2] and not self.hold3_sent and self.diff(now, self.pressed[2]) >= HOLD_3S_MS:
+            self.hold3_sent = True
+            self.send("HOLD_3S")
         if self.pending_confirm is not None and not self.raw[2] and not self.stable[2] and self.diff(now, self.pending_confirm) > DOUBLE_PRESS_MS:
             self.flush_letter()
             self.send("WORD_SPACE")

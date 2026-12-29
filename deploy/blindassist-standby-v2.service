@@ -1,0 +1,21 @@
+[Unit]
+Description=BlindAssist Button-3 Standby Launcher (Service 3)
+After=network-online.target sound.target blindassist-web-gateway.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+SupplementaryGroups=audio video dialout
+WorkingDirectory=/home/pi/Desktop/BlindAssist/blindassistV2
+Environment=BLINDASSIST_IPC_ENABLED=1
+ExecStart=/home/pi/Desktop/BlindAssist/blindassistV2/.venv/bin/python /home/pi/Desktop/BlindAssist/blindassistV2/scripts/standby_button3.py
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
