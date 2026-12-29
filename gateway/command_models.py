@@ -13,6 +13,7 @@ class CommandType(str, Enum):
     GET_CAPABILITIES = "GET_CAPABILITIES"
     START_MODE = "START_MODE"
     CANCEL_OPERATION = "CANCEL_OPERATION"
+    SHUTDOWN_TERMINAL = "SHUTDOWN_TERMINAL"
 
 
 class CommandSource(str, Enum):
@@ -126,6 +127,7 @@ class CommandRequest:
                 CommandType.GET_STATUS: set(),
                 CommandType.GET_CAPABILITIES: set(),
                 CommandType.CANCEL_OPERATION: {"target_request_id"},
+                CommandType.SHUTDOWN_TERMINAL: set(),
             }[self.command_type]
             if parameters.keys() != keys:
                 raise CommandValidationError("INVALID_PARAMETERS")

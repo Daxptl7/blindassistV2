@@ -195,6 +195,19 @@ export class BlindAssistApiClient {
     });
   }
 
+  shutdownDevice(
+    requestId: string = createRequestId("shutdown"),
+  ): Promise<{ api_version: string; command: CommandReceipt }> {
+    return this.requestJson("/api/v1/commands", {
+      method: "POST",
+      body: {
+        request_id: requestId,
+        command_type: "SHUTDOWN_TERMINAL",
+        parameters: {},
+      },
+    });
+  }
+
   getEvents(sinceSeq = 0, limit = 50): Promise<{ events: GatewayEvent[]; latest_seq: number }> {
     return this.requestJson(`/api/v1/events?since_seq=${sinceSeq}&limit=${limit}`);
   }

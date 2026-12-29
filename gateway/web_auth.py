@@ -149,9 +149,12 @@ class WebAuthService:
             device = self.db.get_paired_device_by_token_hash(self._hash_token(token))
             if device is None:
                 raise GatewayError("UNAUTHORIZED", 401)
+            allowed = frozenset(device["allowed_commands"]) | (
+                {"SHUTDOWN_TERMINAL"} if "CANCEL_OPERATION" in device["allowed_commands"] else frozenset()
+            )
             principal = Principal(
                 device["device_id"],
-                frozenset(device["allowed_commands"]),
+                allowed,
                 frozenset(device["allowed_modes"]),
             )
             return WebIdentity(

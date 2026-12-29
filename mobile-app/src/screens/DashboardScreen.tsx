@@ -3,7 +3,7 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import * as Speech from "expo-speech";
 import { ApiClientError, BlindAssistApiClient } from "../api/client";
 import { SocketConnectionState } from "../api/socket";
-import { ActiveModeCard, isTerminalBusy, showBusyModePopup } from "../components/ActiveModeCard";
+import { ActiveModeCard, confirmShutdownDevice, isTerminalBusy, showBusyModePopup } from "../components/ActiveModeCard";
 import {
   AccessibleButton,
   BentoStatTile,
@@ -177,6 +177,20 @@ export function DashboardScreen({
       onRefreshStatus();
     } catch (err) {
       setNotice(err instanceof ApiClientError ? `Stop failed: ${err.code}` : "Stop failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleShutdownDevice = async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await client.shutdownDevice();
+      setNotice(t.shutdownSent);
+      onRefreshStatus();
+    } catch (err) {
+      setNotice(err instanceof ApiClientError ? `Shutdown failed: ${err.code}` : "Shutdown failed.");
     } finally {
       setBusy(false);
     }
@@ -536,6 +550,22 @@ export function DashboardScreen({
           );
         })}
       </View>
+
+      {stateStr === "IDLE" || stateStr === "BUSY" ? (
+        <GlassCard highlightColor={colors.danger}>
+          <Text style={sharedStyles.subheading}>Device Power</Text>
+          <Text style={sharedStyles.mutedText}>
+            Safely stops any active mode and terminates main.py on the Raspberry Pi.
+          </Text>
+          <AccessibleButton
+            title={t.shutdownDevice}
+            variant="danger"
+            disabled={busy}
+            onPress={() => confirmShutdownDevice(language, handleShutdownDevice)}
+            accessibilityHint="Terminates main.py on the Raspberry Pi"
+          />
+        </GlassCard>
+      ) : null}
 
       {/* Collapsible Live Activity Log */}
       <GlassCard>

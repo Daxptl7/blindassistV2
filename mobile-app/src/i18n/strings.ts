@@ -101,6 +101,11 @@ export interface AppStrings {
   activeOnDevice: string;
   stoppingMode: string;
   cancelNotSupported: string;
+  shutdownDevice: string;
+  shutdownConfirmTitle: string;
+  shutdownConfirmBody: string;
+  shutdownSent: string;
+  cancelAction: string;
 }
 
 export const STRINGS: Record<AppLanguage, AppStrings> = {
@@ -169,6 +174,11 @@ export const STRINGS: Record<AppLanguage, AppStrings> = {
     activeOnDevice: "ACTIVE ON DEVICE",
     stoppingMode: "Terminating...",
     cancelNotSupported: "This mode finishes automatically and cannot be cancelled mid-run.",
+    shutdownDevice: "Shutdown Device (Stop main.py)",
+    shutdownConfirmTitle: "Shutdown BlindAssist Device?",
+    shutdownConfirmBody: "This stops any active mode and terminates main.py on the Raspberry Pi. Keep the gateway running to restart it later.",
+    shutdownSent: "Shutdown signal sent — main.py is terminating.",
+    cancelAction: "Cancel",
   },
   hi: {
     appTitle: "ब्लाइंडअसिस्ट साथी",
@@ -235,6 +245,11 @@ export const STRINGS: Record<AppLanguage, AppStrings> = {
     activeOnDevice: "डिवाइस पर सक्रिय",
     stoppingMode: "रोका जा रहा है...",
     cancelNotSupported: "यह मोड अपने आप पूरा होगा और बीच में रद्द नहीं किया जा सकता।",
+    shutdownDevice: "डिवाइस बंद करें (Stop main.py)",
+    shutdownConfirmTitle: "क्या BlindAssist डिवाइस बंद करें?",
+    shutdownConfirmBody: "यह किसी भी चालू मोड को रोककर Raspberry Pi पर main.py को बंद कर देगा।",
+    shutdownSent: "शटडाउन सिग्नल भेज दिया गया — main.py बंद हो रहा है।",
+    cancelAction: "रद्द करें",
   },
   gu: {
     appTitle: "બ્લાઇન્ડઅસિસ્ટ સાથી",
@@ -301,5 +316,10 @@ export const STRINGS: Record<AppLanguage, AppStrings> = {
     activeOnDevice: "ડિવાઇસ પર સક્રિય",
     stoppingMode: "બંધ થઈ રહ્યું છે...",
     cancelNotSupported: "આ મોડ આપમેળે પૂર્ણ થશે અને વચ્ચે બંધ કરી શકાતો નથી.",
+    shutdownDevice: "ડિવાઇસ બંધ કરો (Stop main.py)",
+    shutdownConfirmTitle: "BlindAssist ડિવાઇસ બંધ કરીએ?",
+    shutdownConfirmBody: "આ કોઈપણ ચાલુ મોડને રોકીને Raspberry Pi પર main.py બંધ કરશે.",
+    shutdownSent: "શટડાઉન સિગ્નલ મોકલાયો — main.py બંધ થઈ રહ્યું છે.",
+    cancelAction: "રદ કરો",
   },
 };

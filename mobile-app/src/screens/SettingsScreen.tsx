@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { ApiClientError, BlindAssistApiClient } from "../api/client";
+import { confirmShutdownDevice } from "../components/ActiveModeCard";
 import { AccessibleButton, GeoIcon, GlassCard } from "../components/AccessibleUI";
 import { STRINGS } from "../i18n/strings";
 import { useAppTheme } from "../theme/accessibility";
@@ -85,6 +86,16 @@ export function SettingsScreen({
       setNewPassword("");
     } catch (err) {
       setNotice(err instanceof ApiClientError ? `User error: ${err.code}` : "Failed to create user.");
+    }
+  };
+
+  const handleShutdown = async () => {
+    setNotice(null);
+    try {
+      await client.shutdownDevice();
+      setNotice(t.shutdownSent);
+    } catch (err) {
+      setNotice(err instanceof ApiClientError ? `Shutdown failed: ${err.code}` : "Shutdown failed.");
     }
   };
 
@@ -243,6 +254,23 @@ export function SettingsScreen({
             <Text style={sharedStyles.mutedText}>Reload account, paired devices & history</Text>
           </View>
           <GeoIcon name="chevron" color={colors.textMuted} size={13} />
+        </Pressable>
+
+        <Pressable
+          onPress={() => confirmShutdownDevice(language, handleShutdown)}
+          accessible
+          accessibilityRole="button"
+          accessibilityLabel={t.shutdownDevice}
+          style={[styles.groupRow, styles.groupDivider, { borderTopColor: colors.borderMuted }]}
+        >
+          <View style={[styles.groupIcon, { backgroundColor: colors.dangerBg }]}>
+            <GeoIcon name="logout" color={colors.danger} size={16} />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={[sharedStyles.label, { color: colors.danger }]}>{t.shutdownDevice}</Text>
+            <Text style={sharedStyles.mutedText}>Stop active mode and terminate main.py cleanly</Text>
+          </View>
+          <GeoIcon name="chevron" color={colors.danger} size={13} />
         </Pressable>
       </GlassCard>
 

@@ -57,6 +57,19 @@ export function showBusyModePopup({
   Alert.alert(t.busyAlertTitle, body, buttons, { cancelable: true });
 }
 
+export function confirmShutdownDevice(language: AppLanguage, onConfirm: () => void) {
+  const t = STRINGS[language];
+  Alert.alert(
+    t.shutdownConfirmTitle,
+    t.shutdownConfirmBody,
+    [
+      { text: t.cancelAction, style: "cancel" },
+      { text: t.shutdownDevice, style: "destructive", onPress: onConfirm },
+    ],
+    { cancelable: true },
+  );
+}
+
 function resolveLivePhase(
   status: TerminalStatus | null,
   events: GatewayEvent[],

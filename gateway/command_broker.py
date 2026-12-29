@@ -76,6 +76,7 @@ class CommandBroker:
         self._event_seq = 0
         self._active = None
         self._closed = False
+        self._shutdown_requested = False
         self._last_operation_status = None
         self._work = threading.Event()
         self._capabilities = self._validate_capabilities(capabilities)
@@ -91,6 +92,11 @@ class CommandBroker:
     def _assert_owner(self):
         if threading.current_thread() is not self._owner:
             raise RuntimeError("Only the designated execution owner may advance modes")
+
+    @property
+    def shutdown_requested(self) -> bool:
+        with self._lock:
+            return self._shutdown_requested
 
     def update_capabilities(self, capabilities):
         self._assert_owner()
@@ -211,7 +217,7 @@ class CommandBroker:
             if existing is not None:
                 return (self._receipt(existing) if existing.request == request else
                         self._refuse(request, "REQUEST_ID_CONFLICT"))
-            if self._closed:
+            if self._closed or self._shutdown_requested:
                 return self._refuse(request, "BROKER_CLOSED")
             if len(self._records) >= self._max_records:
                 return self._refuse(request, "HISTORY_FULL")
@@ -243,6 +249,21 @@ class CommandBroker:
                 else:
                     self._change(record, State.RUNNING)
                     self._change(record, State.COMPLETED)
+            elif request.command_type == CommandType.SHUTDOWN_TERMINAL:
+                self._change(record, State.RUNNING)
+                self._shutdown_requested = True
+                for key in self._pending:
+                    self._change(self._records[key], State.CANCELLED, "BROKER_CLOSED")
+                    self._records[key].cancel_event.set()
+                self._pending.clear()
+                if self._active is not None:
+                    active = self._records[self._active]
+                    if active.state == State.RUNNING:
+                        self._change(active, State.CANCEL_REQUESTED)
+                    active.cancel_event.set()
+                record.data = {"shutdown": True}
+                self._change(record, State.COMPLETED)
+                self._work.set()
             else:
                 self._change(record, State.RUNNING)
                 record.data = (self._status() if request.command_type == CommandType.GET_STATUS
@@ -333,7 +354,8 @@ class CommandBroker:
     def _status(self):
         record = self._records.get(self._active)
         return {
-            "terminal_state": ("SHUTTING_DOWN" if record else "CLOSED") if self._closed else
+            "terminal_state": ("SHUTTING_DOWN" if (record or self._shutdown_requested) else "CLOSED")
+                              if (self._closed or self._shutdown_requested) else
                               ("BUSY" if record else "IDLE"),
             "active_mode": record.request.parameters["mode"] if record else None,
             "active_request_id": self._active,

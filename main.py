@@ -2324,6 +2324,8 @@ def _cooperative_menu_choice():
                 return choice
             if broker is not None:
                 try:
+                    if broker.shutdown_requested:
+                        return "__REMOTE_SHUTDOWN__"
                     broker.update_capabilities(_command_capabilities())
                     request = broker.take_next(allow_dispatch=True)
                     if request is not None:
@@ -2359,6 +2361,8 @@ def _cooperative_menu_choice():
             return _keyboard_input("", default=None)
         if broker is not None:
             try:
+                if broker.shutdown_requested:
+                    return "__REMOTE_SHUTDOWN__"
                 broker.update_capabilities(_command_capabilities())
                 request = broker.take_next(allow_dispatch=drained and not arbiter.physical_pending)
                 if request is not None:
@@ -2459,8 +2463,18 @@ def main():
     consecutive_empty = 0
     while running:
         try:
+            if _command_broker is not None and _command_broker.shutdown_requested:
+                logger.info("Remote shutdown requested from companion.")
+                running = False
+                continue
+
             print("\n" + "─" * 50)
             choice = _get_menu_choice()
+
+            if choice == "__REMOTE_SHUTDOWN__" or (_command_broker is not None and _command_broker.shutdown_requested):
+                logger.info("Remote shutdown requested from companion.")
+                running = False
+                continue
 
             if choice is None:
                 consecutive_empty += 1
